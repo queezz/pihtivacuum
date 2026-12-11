@@ -11,7 +11,7 @@ from zipfile import ZipFile, ZIP_DEFLATED
 from hashlib import sha256
 from datetime import datetime, timedelta
 from functools import wraps
-from threading import Lock
+from threading import RLock
 from pathlib import Path
 
 from flask import (
@@ -31,6 +31,7 @@ from flask import (
 from pihti import __version__
 from pihti import neighbours as ensemble
 from pihti import plumbing as plumbing_map
+from pihti.layouts import LAYOUT_CONTROL, VacuumLayouts, layout_name
 from pihti.recordings import companion_paths, recording_columns
 from plotly.offline import get_plotlyjs
 from pihti.roster import default_private_dir as _default_private_dir
@@ -275,6 +276,9 @@ def state_at_index(events: list[dict], state_now: dict[str, bool], idx: int) -> 
             row.append(last_by_id.get(change["id"]))
             last_by_id[change["id"]] = change["state"]
         previous.append(row)
+    # A copied or legacy snapshot may omit a control that the log records.
+    for key, last_value in last_by_id.items():
+        state.setdefault(key, last_value)
     for event_idx in range(len(events) - 1, idx, -1):
         changes = events[event_idx]["changes"]
         for change_idx in range(len(changes) - 1, -1, -1):
@@ -340,7 +344,7 @@ def line_mode_at(context_log: Path, moment: datetime) -> str:
 
 
 def memory_timeline(
-    plumbing: dict,
+    layouts: VacuumLayouts,
     events: list[dict],
     base_state: dict,
     modes: list[tuple[datetime, str]],
@@ -362,19 +366,19 @@ def memory_timeline(
     cursor = 0
     mode = "unknown"
     for event in events:
-        # A practice sequence is one event with several presses in it, so the
-        # whole sequence lands before the memory is asked what it now holds:
-        # one prediction per event, which is the "one state jump" the mode
-        # exists for.
-        for change in event["changes"]:
-            state[change["id"]] = "active" if change["state"] else "inactive"
         while cursor < len(modes) and modes[cursor][0] <= event["ts"]:
             mode = modes[cursor][1]
             cursor += 1
-        prediction = plumbing_map.predict(
-            plumbing, state, mode, memory=memory, now=event["ts"]
-        )
-        memory = plumbing_map.update_memory(plumbing, memory, prediction, event["ts"])
+        # Installing and then isolating a volume in one rehearsal can give it
+        # a remembered vacuum. Replay those presses in order, with one snapshot.
+        changes = event["changes"]
+        replay_trial = any(change["id"] == LAYOUT_CONTROL for change in changes)
+        for index, change in enumerate(changes):
+            state[change["id"]] = "active" if change["state"] else "inactive"
+            if replay_trial or index == len(changes) - 1:
+                mapping = layouts.map_for(state)
+                prediction = plumbing_map.predict(mapping, state, mode, memory=memory, now=event["ts"])
+                memory = plumbing_map.update_memory(mapping, memory, prediction, event["ts"])
         snapshots.append(memory)
     return snapshots
 
@@ -569,10 +573,9 @@ def create_app(test_config: dict | None = None) -> Flask:
     memory_rebuilt = bool(volume_memory) and not plumbing_map.memory_predates_metering(volume_memory)
     logs = load_logs_from_csv(Path(app.config["LOG_FILE"]))[-MAX_LOGS:]
     element_config = _load_json(Path(app.config["ELEMENTS_CONFIG_FILE"]), [])
-    plumbing = plumbing_map.load_plumbing(app.static_folder)
-    valid_elements = {
-        item["id"] for item in element_config if isinstance(item, dict) and "id" in item
-    }
+    layouts = VacuumLayouts(Path(app.static_folder), element_config)
+    # Both layouts use the same four line configurations.
+    plumbing = layouts.maps["standard"]
     # The drawn valve the Line configuration links to itself (queezz,
     # 2026-09-08: "the membrane 'valve' should be linked"). It has no press of
     # its own: `/update` refuses it outright, so the configuration is the only
@@ -690,7 +693,15 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     power_controls = _load_json(PKG_DIR / "static" / "powerControls.json", [])
     power_config = {item["id"]: item for item in power_controls}
-    power_lock = Lock()
+    diagram_lock = RLock()
+
+    def with_diagram_lock(view):
+        @wraps(view)
+        def wrapped(*args, **kwargs):
+            with diagram_lock:
+                return view(*args, **kwargs)
+        return wrapped
+
     power_gauges = {"plasma-ig": "bypass-ionization-gauge", "qms-ig": "downstream-ionization-gauge",
                     "single-gauge": "upstream-single-gauge"}
 
@@ -701,7 +712,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         relevant = [change for change in changes if change["id"] in power_gauges.values()]
         if not relevant:
             return
-        with power_lock:
+        with diagram_lock:
             state = dict(previous_power) if previous_power is not None else power_snapshot()["state"]
             linked = []
             for change in relevant:
@@ -782,7 +793,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return changes
 
     def record_power(presses, practice=False, auto=False, acknowledge=False):
-        with power_lock:
+        with diagram_lock:
             snapshot = power_snapshot()
             state = snapshot["state"]
             if not practice and len(presses) == 1 and isinstance(presses[0], dict) and presses[0].get("id") in power_config and state.get(presses[0]["id"]) == presses[0].get("status"):
@@ -799,7 +810,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             rehearsed = dict(elements_state)
             warnings = []
             for change in linked:
-                warnings.extend(item for item in plumbing_map.press_warnings(plumbing, rehearsed, change["id"], change["status"], current_line_mode()) if not item.get("advisory"))
+                warnings.extend(item for item in plumbing_map.press_warnings(layouts.map_for(rehearsed), rehearsed, change["id"], change["status"], current_line_mode()) if not item.get("advisory"))
                 rehearsed[change["id"]] = change["status"]
             if warnings and (not practice or auto or not acknowledge):
                 if not practice:
@@ -836,7 +847,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/power/state")
     def power_state():
-        with power_lock:
+        with diagram_lock:
             return jsonify(power_snapshot())
 
     @app.route("/power/update", methods=["POST"])
@@ -858,7 +869,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/power/history/events")
     def power_history_events():
-        with power_lock:
+        with diagram_lock:
             return jsonify(power_events())
 
     @app.route("/power/elements-state")
@@ -879,9 +890,10 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/history")
     def serve_history_view():
-        return render_template("history.html", power_history=request.args.get("diagram") == "power")
+        return render_template("history.html", layout_labels=layouts.extra_names, power_history=request.args.get("diagram") == "power")
 
     @app.route("/history/events")
+    @with_diagram_lock
     def get_history_events():
         events = load_history_events(Path(app.config["LOG_FILE"]))
         return jsonify(
@@ -929,7 +941,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             return memory_cache[1]
         events = load_history_events(log_file)
         snapshots = memory_timeline(
-            plumbing,
+            layouts,
             events,
             state_at_index(events, current_state_flags(), -1),
             load_line_mode_history(context_log),
@@ -966,6 +978,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         """Update the memory from the state as it now stands, and return it."""
         nonlocal volume_memory
         memory = live_memory()
+        plumbing = layouts.map_for(elements_state)
         prediction = plumbing_map.predict(
             plumbing, elements_state, mode or current_line_mode(), memory=memory
         )
@@ -985,7 +998,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         open pipe is VERY slow. And no reason for it to be slow."
         """
         return plumbing_map.predict(
-            plumbing,
+            layouts.map_for(elements_state),
             elements_state,
             mode or current_line_mode(),
             memory=live_memory(),
@@ -1002,7 +1015,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         mode = plumbing_map.resolve_line_mode(
             plumbing, line_mode_at(Path(app.config["OPERATION_CONTEXT_LOG_FILE"]), moment)
         )
-        return plumbing_map.predict(plumbing, state, mode, memory=memory, now=moment)
+        return plumbing_map.predict(layouts.map_for(state), state, mode, memory=memory, now=moment)
 
     def current_line_mode() -> str:
         """What an operator last said is mounted in the line between the vessels.
@@ -1014,7 +1027,18 @@ def create_app(test_config: dict | None = None) -> Flask:
         context = _load_json(Path(app.config["OPERATION_CONTEXT_FILE"]), {})
         return plumbing_map.resolve_line_mode(plumbing, context.get("line_mode"))
 
+    def requested_event(events, moment):
+        # Old links select the last change at the timestamp. New links can
+        # distinguish two recorded layouts within that same second.
+        if "event" not in request.args:
+            return index_at_timestamp(events, moment)
+        idx = request.args.get("event", type=int)
+        if idx is not None and 0 <= idx < len(events) and events[idx]["ts"] == moment:
+            return idx
+        return None
+
     @app.route("/history/state/<int:idx>")
+    @with_diagram_lock
     def get_history_state(idx):
         events = load_history_events(Path(app.config["LOG_FILE"]))
         if idx < 0 or idx >= len(events):
@@ -1022,13 +1046,14 @@ def create_app(test_config: dict | None = None) -> Flask:
         return jsonify({"index": idx, "state": state_at_index(events, current_state_flags(), idx)})
 
     @app.route("/history/state-at")
+    @with_diagram_lock
     def get_history_state_at():
         """Absolute diagram state at a timestamp: the last change at or before it."""
         moment = parse_timestamp(request.args.get("ts"))
         if moment is None:
             return jsonify({"error": "ts must be YYYY-MM-DD HH:MM:SS"}), 400
         events = load_history_events(Path(app.config["LOG_FILE"]))
-        idx = index_at_timestamp(events, moment)
+        idx = requested_event(events, moment)
         if idx is None:
             return jsonify({"error": "No diagram change at or before that moment"}), 404
         return jsonify(
@@ -1040,6 +1065,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         )
 
     @app.route("/state.svg")
+    @with_diagram_lock
     def state_svg():
         """The authored diagram with operator-entered fills applied server-side.
 
@@ -1055,7 +1081,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             if moment is None:
                 return jsonify({"error": "at must be YYYY-MM-DD HH:MM:SS"}), 400
             events = load_history_events(Path(app.config["LOG_FILE"]))
-            idx = index_at_timestamp(events, moment)
+            idx = requested_event(events, moment)
             if idx is None:
                 return jsonify({"error": "No diagram change at or before that moment"}), 404
             snapshots = replayed_memory()
@@ -1069,13 +1095,15 @@ def create_app(test_config: dict | None = None) -> Flask:
                 plumbing,
                 line_mode_at(Path(app.config["OPERATION_CONTEXT_LOG_FILE"]), moment),
             )
-        svg_text = (Path(app.static_folder) / "diagram.svg").read_text(encoding="utf-8")
+        layout = layout_name(state)
+        drawing = "mizuno/diagram.svg" if layout == "mizuno" else "diagram.svg"
+        svg_text = (Path(app.static_folder) / drawing).read_text(encoding="utf-8")
         # `?wide=1` matches a browser whose reading-aid switch is on. Off is the
         # default on both sides since 0.15.0, so the two agree without asking.
         wide = request.args.get("wide") in {"1", "true", "on"}
         return Response(
             render_state_svg(
-                svg_text, element_config, state, plumbing, mode, wide=wide, now=when,
+                svg_text, layouts.controls[layout], state, layouts.map_for(state), mode, wide=wide, now=when,
                 theme=request.args.get("theme", "light"),
             ),
             mimetype="image/svg+xml",
@@ -1083,11 +1111,14 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/update", methods=["POST"])
     @operator_required
+    @with_diagram_lock
     def update_element():
         data = request.get_json(silent=True) or {}
         element_id = data.get("id")
         status = data.get("status")
-        if element_id not in valid_elements or status not in {"active", "inactive"}:
+        if data.get("layout", layout_name(elements_state)) != layout_name(elements_state):
+            return jsonify(error="The recorded layout changed. Refresh the drawing and try again."), 409
+        if element_id not in layouts.ids[layout_name(elements_state)] or status not in {"active", "inactive"}:
             return jsonify({"error": "Invalid element or status"}), 400
         if element_id == linked_valve_id:
             return jsonify(
@@ -1102,7 +1133,7 @@ def create_app(test_config: dict | None = None) -> Flask:
                 }
             )
 
-        warnings = plumbing_map.press_warnings(plumbing, elements_state, element_id, status, current_line_mode())
+        warnings = plumbing_map.press_warnings(layouts.map_for(elements_state), elements_state, element_id, status, current_line_mode())
         warnings = [item for item in warnings if not item.get("advisory")]
         if warnings:
             record_warning_attempt(element_id, status, elements_state, warnings)
@@ -1150,6 +1181,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return jsonify(logs)
 
     @app.route("/state")
+    @with_diagram_lock
     def get_state():
         # Raw stored state, including whatever a pre-0.12.1 press left for the
         # linked `Membrane` valve. Nothing here disagrees with the Line
@@ -1159,27 +1191,36 @@ def create_app(test_config: dict | None = None) -> Flask:
         return jsonify(elements_state)
 
     @app.route("/elements-state")
+    @with_diagram_lock
     def get_elements_state():
         return jsonify(elements_state)
 
     @app.route("/diagram-state")
+    @with_diagram_lock
     def diagram_state():
         """One read-only snapshot for both operational and connectivity paint."""
         state = dict(elements_state)
         memory = {name: dict(entry) for name, entry in live_memory().items()}
         mode = current_line_mode()
-        prediction = plumbing_map.predict(plumbing, state, mode, memory=memory)
+        prediction = plumbing_map.predict(layouts.map_for(state), state, mode, memory=memory)
         return jsonify({"state": state, "prediction": prediction})
 
     @app.route("/elements-config")
     def serve_config():
-        return send_from_directory(directory=app.static_folder, path="elementsConfig.json")
+        layout = request.args.get("layout", "standard")
+        if layout not in layouts.controls:
+            abort(404)
+        return jsonify(layouts.controls[layout])
 
     @app.route("/plumbing")
     def serve_plumbing():
-        return jsonify({**plumbing, "dark_palette": plumbing_map.theme_palette(plumbing)})
+        mapping = layouts.maps.get(request.args.get("layout", "standard"))
+        if mapping is None:
+            abort(404)
+        return jsonify({**mapping, "dark_palette": plumbing_map.theme_palette(mapping)})
 
     @app.route("/predicted-vacuum")
+    @with_diagram_lock
     def predicted_vacuum():
         """What each volume most likely holds, read off the entered valve positions.
 
@@ -1194,7 +1235,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             if moment is None:
                 return jsonify({"error": "at must be YYYY-MM-DD HH:MM:SS"}), 400
             events = load_history_events(Path(app.config["LOG_FILE"]))
-            idx = index_at_timestamp(events, moment)
+            idx = requested_event(events, moment)
             if idx is None:
                 return jsonify({"error": "No diagram change at or before that moment"}), 404
             state = state_at_index(events, current_state_flags(), idx)
@@ -1248,6 +1289,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         """
         if not isinstance(raw, dict):
             return None
+        valid_elements = layouts.ids[layout_name(raw)] | {LAYOUT_CONTROL}
         return {
             apply_id_alias(str(key)): "active" if value in ("active", True) else "inactive"
             for key, value in raw.items()
@@ -1260,6 +1302,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return jsonify({"autosave_seconds": practice_autosave_seconds()})
 
     @app.route("/practice/prediction", methods=["POST"])
+    @with_diagram_lock
     def practice_prediction():
         """The prediction for a practised state, and the memory it leaves.
 
@@ -1280,6 +1323,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             else live_memory()
         )
         moment = datetime.now()
+        plumbing = layouts.map_for(state)
         prediction = plumbing_map.predict(
             plumbing, state, current_line_mode(), memory=memory, now=moment
         )
@@ -1292,6 +1336,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/practice/save", methods=["POST"])
     @operator_required
+    @with_diagram_lock
     def practice_save():
         """Record a whole practised sequence as one signed history event.
 
@@ -1309,26 +1354,39 @@ def create_app(test_config: dict | None = None) -> Flask:
             return jsonify({"error": "presses must be a non-empty list"}), 400
         if len(presses) > MAX_PRACTICE_PRESSES:
             return jsonify({"error": "Too many presses in one sequence"}), 400
-        changes: list[dict[str, str]] = []
-        for item in presses:
-            element_id = apply_id_alias(str((item or {}).get("id") or ""))
-            status = (item or {}).get("status")
-            if element_id not in valid_elements or status not in {"active", "inactive"}:
-                return jsonify({"error": "Invalid element or status"}), 400
-            if element_id == linked_valve_id:
-                return jsonify(
-                    {"error": f"{element_id} follows the Line configuration and cannot be set directly."}
-                ), 400
-            changes.append({"id": element_id, "status": status})
-
+        if data.get("layout", layout_name(elements_state)) != layout_name(elements_state):
+            return jsonify(error="The recorded layout changed. Discard this trial and try again."), 409
+        changes = []
         rehearsed = dict(elements_state)
+        rehearsed[plumbing_map.MEMORY_KEY] = live_memory()
         warnings = []
-        for change in changes:
-            warnings.extend(plumbing_map.press_warnings(plumbing, rehearsed, change["id"], change["status"], current_line_mode()))
-            memory = plumbing_map.update_memory(plumbing, plumbing_map.read_memory(rehearsed),
-                                                plumbing_map.predict(plumbing, rehearsed, current_line_mode()), datetime.now())
-            rehearsed[change["id"]] = change["status"]
+        layout_change = False
+        for item in presses:
+            if not isinstance(item, dict) or item.get("status") not in ("active", "inactive"):
+                return jsonify(error="Invalid element or status"), 400
+            element_id = apply_id_alias(str(item.get("id") or ""))
+            status = item["status"]
+            layout = layout_name(rehearsed)
+            mapping = layouts.maps[layout]
+            if element_id == LAYOUT_CONTROL:
+                if auto or data.get("accept_layout") is not True:
+                    return jsonify(error="Confirm the physical layout before accepting it."), 409
+                layout_change = True
+                # Equipment removed from the drawing starts off on reinstallation.
+                if status == "inactive":
+                    for key in sorted(layouts.ids["mizuno"] - layouts.ids["standard"]):
+                        if rehearsed.get(key) == "active":
+                            changes.append({"id": key, "status": "inactive"})
+                            rehearsed[key] = "inactive"
+            elif element_id not in layouts.ids[layout] or element_id == linked_valve_id:
+                return jsonify(error="This element cannot be set in the selected layout."), 400
+            else:
+                warnings.extend(plumbing_map.press_warnings(mapping, rehearsed, element_id, status, current_line_mode()))
+            memory = plumbing_map.update_memory(mapping, plumbing_map.read_memory(rehearsed),
+                                                plumbing_map.predict(mapping, rehearsed, current_line_mode()), datetime.now())
+            rehearsed[element_id] = status
             rehearsed[plumbing_map.MEMORY_KEY] = memory
+            changes.append({"id": element_id, "status": status})
         warnings = [item for item in warnings if not item.get("advisory")]
         if warnings and (auto or data.get("acknowledge_warnings") is not True):
             return jsonify({"warnings": warnings, "error": "Warnings require an explicit review before saving."}), 409
@@ -1343,6 +1401,9 @@ def create_app(test_config: dict | None = None) -> Flask:
         save_state()
         count = len(changes)
         note = f"practice sequence, {count} press{'' if count == 1 else 'es'}"
+        if layout_change:
+            label = "Mizuno three-vessel station" if layout_name(rehearsed) == "mizuno" else "standard two-vessel line"
+            note += f", accepted layout: {label}"
         if auto:
             note += ", saved by the timer"
         if warnings:
@@ -1385,14 +1446,14 @@ def create_app(test_config: dict | None = None) -> Flask:
     def warning_attempt():
         data = request.get_json(silent=True) or {}
         element_id, status = data.get("id"), data.get("status")
-        if element_id not in valid_elements or status not in {"active", "inactive"} or element_id == linked_valve_id:
-            return jsonify({"error": "Invalid element or status"}), 400
         state = practised_state(data.get("state")) if "state" in data else dict(elements_state)
         if state is None:
             return jsonify({"error": "state must be an object of element ids"}), 400
+        if element_id not in layouts.ids[layout_name(state)] or status not in ("active", "inactive") or element_id == linked_valve_id:
+            return jsonify(error="Invalid element or status"), 400
         if isinstance(data.get("memory"), dict):
             state[plumbing_map.MEMORY_KEY] = plumbing_map.read_memory({plumbing_map.MEMORY_KEY: data["memory"]})
-        warnings = plumbing_map.press_warnings(plumbing, state, element_id, status, current_line_mode())
+        warnings = plumbing_map.press_warnings(layouts.map_for(state), state, element_id, status, current_line_mode())
         warnings = [item for item in warnings if not item.get("advisory")]
         if warnings:
             record_warning_attempt(element_id, status, state, warnings)
@@ -1423,8 +1484,6 @@ def create_app(test_config: dict | None = None) -> Flask:
         data = request.get_json(silent=True) or {} if request.method == "POST" else {}
         element_id = apply_id_alias(str(data.get("id") or request.args.get("id") or ""))
         status = data.get("status") or request.args.get("status")
-        if element_id not in valid_elements or status not in {"active", "inactive"}:
-            return jsonify({"error": "Invalid element or status"}), 400
         # A POST may carry the practised state to judge the press against, so a
         # rehearsal gets the same warnings a real press would — seeing them is
         # the point of practising (queezz, 2026-09-08). Absent, or on a GET, the
@@ -1434,11 +1493,14 @@ def create_app(test_config: dict | None = None) -> Flask:
             return jsonify({"error": "state must be an object of element ids"}), 400
         if practised is not None and isinstance(data.get("memory"), dict):
             practised[plumbing_map.MEMORY_KEY] = plumbing_map.read_memory({plumbing_map.MEMORY_KEY: data["memory"]})
+        state = practised if practised is not None else elements_state
+        if element_id not in layouts.ids[layout_name(state)] or status not in ("active", "inactive"):
+            return jsonify(error="Invalid element or status"), 400
         return jsonify(
             {
                 "warnings": plumbing_map.press_warnings(
-                    plumbing,
-                    practised if practised is not None else elements_state,
+                    layouts.map_for(state),
+                    state,
                     element_id,
                     status,
                     current_line_mode(),
@@ -1470,6 +1532,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return jsonify(guides)
 
     @app.route("/operation-context", methods=["GET", "POST"])
+    @with_diagram_lock
     def operation_context():
         context_file = Path(app.config["OPERATION_CONTEXT_FILE"])
         context = _load_json(

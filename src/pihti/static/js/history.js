@@ -94,6 +94,11 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
             lastById[change.id] = change.state;
             return before;
         }));
+        if (!POWER_HISTORY) {
+            for (const [id, value] of Object.entries(lastById)) {
+                if (!(id in state)) state[id] = value;
+            }
+        }
         for (let eventIdx = events.length - 1; eventIdx > idx; eventIdx -= 1) {
             const changes = changesOf(events[eventIdx]);
             for (let changeIdx = changes.length - 1; changeIdx >= 0; changeIdx -= 1) {
@@ -113,12 +118,19 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
         return idx;
     }
 
+    function eventIndexAtSameSecond() {
+        if (POWER_HISTORY || selectedIdx === null) return undefined;
+        const ts = events[selectedIdx].ts;
+        return events[selectedIdx - 1]?.ts === ts || events[selectedIdx + 1]?.ts === ts ? selectedIdx : undefined;
+    }
+
     function readAddress() {
         const params = new URLSearchParams(window.location.search);
         const at = (params.get("at") || "").replace("T", " ").trim();
         const day = (params.get("day") || "").trim();
         if (at) {
-            const idx = indexAtOrBefore(at);
+            const exact = Number(params.get("event"));
+            const idx = params.has("event") && events[exact]?.ts === at ? exact : indexAtOrBefore(at);
             if (idx !== null) return {idx, date: /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : dateOf(events[idx].ts)};
             if (/^\d{4}-\d{2}-\d{2}/.test(at)) return {idx: null, date: at.slice(0, 10), cutoff: at};
         }
@@ -131,8 +143,10 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
         if (POWER_HISTORY) params.set("diagram", "power");
         if (selectedIdx !== null) {
             params.set("at", events[selectedIdx].ts);
+            const exact = eventIndexAtSameSecond();
+            if (exact !== undefined) params.set("event", exact);
             if (selectedDate !== dateOf(events[selectedIdx].ts)) params.set("day", selectedDate);
-            try { localStorage.setItem(SELECTION_KEY, events[selectedIdx].ts); } catch (_) { /* Storage is optional. */ }
+            try { localStorage.setItem(SELECTION_KEY, exact === undefined ? events[selectedIdx].ts : events[selectedIdx].ts + "#" + exact); } catch (_) { /* Storage is optional. */ }
         }
         else if (unavailableMoment) params.set("at", unavailableMoment);
         else if (selectedDate) params.set("day", selectedDate);
@@ -273,7 +287,9 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
         if (!event) return;
         const link = document.getElementById("moment-link");
         link.textContent = event.ts;
-        link.href = `${HISTORY_PATH}?${POWER_HISTORY ? 'diagram=power&' : ''}at=${encodeURIComponent(event.ts)}`;
+        const index = eventIndexAtSameSecond();
+        const exact = index === undefined ? "" : "&event=" + index;
+        link.href = `${HISTORY_PATH}?${POWER_HISTORY ? 'diagram=power&' : ''}at=${encodeURIComponent(event.ts)}${exact}`;
         const changes = changesOf(event);
         const grouped = changes.length > 1;
         const component = componentLabel(event.id);
@@ -290,7 +306,7 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
             : (event.state ? "active" : "inactive");
         document.getElementById("moment-user").textContent = event.user || "—";
         if (POWER_HISTORY) document.getElementById("moment-image").hidden = true;
-        document.getElementById("moment-image-link").href = `/state.svg?at=${encodeURIComponent(event.ts)}`;
+        document.getElementById("moment-image-link").href = `/state.svg?at=${encodeURIComponent(event.ts)}${exact}`;
         window.pihtiUpdateImageLink?.();
     }
 
@@ -298,7 +314,7 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
         if (!diagramReady || !pendingState || typeof window.applyState !== "function") return;
         const stateForApply = {};
         for (const [id, value] of Object.entries(pendingState)) stateForApply[id] = value ? "active" : "inactive";
-        window.applyState(stateForApply, selectedIdx === null ? null : events[selectedIdx].ts);
+        window.applyState(stateForApply, selectedIdx === null ? null : events[selectedIdx].ts, undefined, eventIndexAtSameSecond());
     }
 
     function selectDate(dateStr, cutoff = `${dateStr} 23:59:59`) {
@@ -391,7 +407,9 @@ function pihtiGroupHistoryEvents(rows, gapSeconds = 60) {
         } else {
             let remembered;
             try { remembered = localStorage.getItem(SELECTION_KEY); } catch (_) { /* Storage is optional. */ }
-            const idx = events.findIndex((event) => event.ts === remembered);
+            const [stamp, index] = (remembered || "").split("#");
+            const idx = index !== undefined && events[Number(index)]?.ts === stamp
+                ? Number(index) : events.findIndex(event => event.ts === stamp);
             if (events.length) selectEvent(idx >= 0 ? idx : events.length - 1);
             else selectDate(todayStr());
         }

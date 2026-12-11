@@ -8,6 +8,14 @@
 <div class="page">
     <aside class="rail rail-left" id="guide-controls" aria-label="Diagram controls">
         <button class="drawer-close" type="button">Close</button>
+        <section class="rail-card">
+            <h2 class="rail-label"><label for="vacuum-layout">Vacuum layout</label></h2>
+            <select id="vacuum-layout" disabled>
+                <option value="standard">Standard · two vessels</option>
+                <option value="mizuno">Mizuno · three vessels</option>
+            </select>
+            <p class="practice-note" id="layout-note" role="status">Loading recorded layout…</p>
+        </section>
         {# Both left-rail cards give ground the same way the guide card does:
            only the part inside `.scrolls` shrinks, so on a short window the
            controls stay inside the rail's own box instead of painting past its

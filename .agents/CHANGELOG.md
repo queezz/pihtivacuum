@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.0
+
+- Vacuum can try the optional Mizuno three-vessel station in Practice. GV-L isolates the ICF70 cross, and running TMP 3 colours its reachable volume teal.
+- Accept the layout when the rig matches it, or discard the trial. Acceptance records one signed Vacuum event and History replays the layout at that moment. Automatic saving pauses for layout trials.
+
 ## 0.30.0
 
 - Making a plasma no longer raises the turbo warning. Gas let into a vessel its own running turbo pumps, through the argon needle valve or a mass-flow controller, is the designed mode of operation: no banner and no Practice, and the vessel reads "gas · metered".

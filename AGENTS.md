@@ -1,5 +1,16 @@
 # PIHTI interactive diagram agent guide
 
+## Optional three-vessel layout (owner, 2026-12-11, 0.31.0)
+
+The standard two-vessel line is the default for a missing layout annotation.
+The Vacuum layout selector tries the E5 Mizuno station in Practice, with GV-L
+and TMP 3 together. Keep this choice independent of the four line modes.
+Only explicit, operator-confirmed acceptance records a physical layout change.
+A layout trial never autosaves. Record acceptance and its equipment changes
+as one Vacuum event. Historical predictions and SVGs use that event's layout.
+Returning to the standard line clears the removed station's equipment marks.
+The cross has its own teal high vacuum when a running TMP 3 reaches it.
+
 ## Withdrawn operations and unroughed turbo exposure (owner, 2026-10-01; 0.28.0)
 
 Operation guides are withdrawn from the Vacuum surface: no Operations controls, Current guide card or guide fetch. Earlier claims that the guides are confirmed no longer authorize exposing them. Line configuration and Practice remain.

@@ -1,0 +1,184 @@
+{
+  "extend": {
+    "plasma-vessel": [
+      "plasma-vacuum-cross-port"
+    ],
+    "atmosphere": [
+      "cross-tmp-to-rotary-pipe-vent-air-side"
+    ]
+  },
+  "volumes": {
+    "cross-vessel": {
+      "label": "ICF70 diagnostic cross",
+      "group": "icf70-station-pipes",
+      "vessel": "cross-vacuum",
+      "rank": 3,
+      "junctions": [
+        "cross-tee"
+      ],
+      "elements": [
+        "cross-gate-port",
+        "cross-vacuum",
+        "cross-bellows",
+        "cross-tee",
+        "cross-tee-to-gv-pipe"
+      ],
+      "high_vacuum": "cross-high-vacuum",
+      "symbol_box": [
+        105,
+        284,
+        133,
+        310
+      ]
+    },
+    "cross-turbo-line": {
+      "label": "Cross turbo line",
+      "group": "icf70-station-pipes",
+      "elements": [
+        "cross-gv-to-tmp-pipe"
+      ]
+    },
+    "cross-foreline": {
+      "label": "Cross backing line",
+      "group": "icf70-station-pipes",
+      "elements": [
+        "cross-tmp-to-rotary-pipe",
+        "cross-tmp-to-rotary-pipe-vent"
+      ]
+    }
+  },
+  "valves": [
+    {
+      "id": "GVL",
+      "joins": [
+        "plasma-vessel",
+        "cross-vessel"
+      ]
+    },
+    {
+      "id": "GVC",
+      "joins": [
+        "cross-vessel",
+        "cross-turbo-line"
+      ]
+    },
+    {
+      "id": "cross-pumpline-vent-valve",
+      "joins": [
+        "cross-foreline",
+        "atmosphere"
+      ],
+      "vent": true
+    }
+  ],
+  "pumps": [
+    {
+      "id": "TMPC",
+      "kind": "turbo",
+      "volume": "cross-turbo-line",
+      "backed_by": "cross-foreline",
+      "stopped": "passage",
+      "serves": "cross-vessel",
+      "parts": [
+        "TMPC-part1",
+        "TMPC-part2",
+        "TMPC-part3",
+        "TMPC-part4"
+      ]
+    },
+    {
+      "id": "RoughC",
+      "kind": "rough",
+      "oil_sealed": true,
+      "volume": "cross-foreline",
+      "parts": [
+        "RoughC-part1",
+        "RoughC-part2",
+        "RoughC-part3"
+      ]
+    }
+  ],
+  "gauges": [
+    {
+      "id": "cross-ionization-gauge",
+      "kind": "ionization",
+      "volume": "cross-vessel",
+      "stem": "cross-ionization-gauge-stem"
+    }
+  ],
+  "state": {
+    "id": "cross-high-vacuum",
+    "label": "High vacuum, ICF70 cross",
+    "color": "#007f8c",
+    "meaning": "TMP 3 pumps the cross side"
+  },
+  "dark_color": "#16a3b8",
+  "controls": [
+    {
+      "id": "GVL",
+      "label": "Cross gate valve (GV-L)",
+      "colors": {
+        "active": "#9bf08d",
+        "inactive": "gray"
+      },
+      "confirmToggle": true
+    },
+    {
+      "id": "GVC",
+      "label": "Cross turbo L-valve (GVC)",
+      "colors": {
+        "active": "#9bf08d",
+        "inactive": "gray"
+      },
+      "confirmToggle": true
+    },
+    {
+      "id": "TMPC",
+      "label": "Cross turbo pump (TMP 3)",
+      "confirmToggle": true
+    },
+    {
+      "id": "RoughC",
+      "label": "Roughing line, cross (RP 3)",
+      "confirmToggle": true
+    },
+    {
+      "id": "cross-pumpline-vent-valve",
+      "label": "Cross backing line vent valve",
+      "colors": {
+        "active": "#9bf08d",
+        "inactive": "gray"
+      },
+      "confirmToggle": true
+    },
+    {
+      "id": "cross-ionization-gauge",
+      "label": "Cross ionization gauge",
+      "colors": {
+        "active": "#ffc75e",
+        "inactive": "gray"
+      },
+      "confirmToggle": false
+    }
+  ],
+  "dark_surfaces": {
+    "cross-label-1": {
+      "fill": "#d6e3ec"
+    },
+    "cross-label-2": {
+      "fill": "#d6e3ec"
+    },
+    "cross-label-3": {
+      "fill": "#d6e3ec"
+    },
+    "cross-label-4": {
+      "fill": "#d6e3ec"
+    },
+    "cross-label-5": {
+      "fill": "#d6e3ec"
+    },
+    "cross-label-6": {
+      "fill": "#d6e3ec"
+    }
+  }
+}

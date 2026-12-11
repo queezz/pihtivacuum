@@ -15,7 +15,7 @@ from pihti import __version__
 from pihti import plumbing as plumbing_map
 from pihti import roster
 from pihti.cli import main as cli_main
-from pihti.server import _load_or_create_session_secret, create_app
+from pihti.server import _load_or_create_session_secret, create_app, save_log_csv
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[1]
@@ -69,6 +69,100 @@ def client(app):
 
 def identify(client):
     return client.post("/api/identify", json={"username": "operator"})
+
+
+def test_mizuno_layout_trial_acceptance_and_replay(tmp_path):
+    (tmp_path / "operators.json").write_text('{"operators":["operator"]}')
+    (tmp_path / "logs.csv").write_text("timestamp,id,status,user\n2026-01-02 12:00:00,GVU,active,operator\n")
+    (tmp_path / "elements_state.json").write_text('{"GVU":"active"}')
+    client = make_app(tmp_path).test_client()
+    marker = "mizuno-station"
+    changes = [{"id": key, "status": "active"} for key in (marker, "GVC", "TMPC", "RoughC")]
+    state = {change["id"]: change["status"] for change in changes}
+    baseline = client.get("/diagram-state").json
+    files = {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
+    assert marker not in baseline["state"]
+    assert "cross-vessel" not in baseline["prediction"]["volumes"]
+    trial = client.post("/practice/prediction", json={"state": state}).json["prediction"]
+    assert trial["volumes"]["cross-vessel"] == "cross-high-vacuum"
+    assert trial["volumes"]["plasma-vessel"] == "isolated"
+    assert trial["elements"]["TMPC"]["fill"] == "#007f8c"
+    assert client.post("/practice/save", json={"presses": changes, "accept_layout": True}).status_code == 428
+    identify(client)
+    for key in (marker, "TMPC"):
+        assert client.post("/update", json={"id": key, "status": "active"}).status_code == 400
+    for flags in ({}, {"auto": True, "accept_layout": True}):
+        assert client.post("/practice/save", json={"presses": changes, **flags}).status_code == 409
+    assert client.post("/practice/save", json={"presses": changes[1:]}).status_code == 400
+    assert client.get("/diagram-state").json == baseline
+    assert {p: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == files
+
+    accepted = client.post("/practice/save", json={"layout": "standard", "presses": changes, "accept_layout": True})
+    assert accepted.status_code == 200
+    assert accepted.json["state"]["GVU"] == "active"
+    assert accepted.json["prediction"]["connections"]["cross-vessel"]["pumps"][0]["id"] == "TMPC"
+    restarted = make_app(tmp_path).test_client()
+    assert restarted.get("/diagram-state").json["state"][marker] == "active"
+    events = restarted.get("/history/events").json
+    assert len(events) == 2 and len(events[-1]["changes"]) == 4
+    assert "Mizuno" in events[-1]["note"]
+    for event, expected in zip(events, (False, True)):
+        svg = restarted.get("/state.svg", query_string={"at": event["ts"], "theme": "dark"}).data
+        prediction = restarted.get("/predicted-vacuum", query_string={"at": event["ts"]}).json
+        assert (b'id="TMPC"' in svg) == expected
+        assert ("cross-vessel" in prediction["volumes"]) == expected
+
+    # A browser that started on the old layout cannot accept its stale trial.
+    assert client.post("/practice/save", json={"layout": "standard", "presses": changes, "accept_layout": True}).status_code == 409
+    assert client.post("/update", json={"id": "GVL", "status": "active"}).json["prediction"]["volumes"]["plasma-vessel"] == "cross-high-vacuum"
+    revert = client.post("/practice/save", json={"presses": [{"id": marker, "status": "inactive"}], "accept_layout": True})
+    assert revert.status_code == 200
+    assert "cross-vessel" not in revert.json["prediction"]["volumes"]
+    assert revert.json["state"]["TMPC"] == "inactive"
+    assert client.post("/update", json={"id": "TMPC", "status": "active"}).status_code == 400
+
+
+def test_mizuno_map_geometry_and_cross_equipment_warnings(client):
+    svg = client.get("/static/mizuno/diagram.svg").data
+    ids = [node.get("id") for node in ET.fromstring(svg).iter() if node.get("id")]
+    assert len(ids) == len(set(ids))
+    mapping = client.get("/plumbing?layout=mizuno").json
+    for volume in mapping["volumes"].values():
+        assert set(volume["elements"]) <= set(ids)
+    controls = client.get("/elements-config?layout=mizuno").json
+    assert {control["id"] for control in controls} <= set(ids)
+    cross = mapping["volumes"]["cross-vessel"]
+    assert plumbing_map.box_inside(svg.decode(), cross["vessel"], cross["symbol_box"])
+    assert "cross-high-vacuum" not in {v["id"] for v in client.get("/plumbing").json["states"]}
+    assert mapping["dark_palette"]["colours"]["#007f8c"] == "#16a3b8"
+    state = {"mizuno-station": "active", "cross-pumpline-vent-valve": "active", "GVC": "active"}
+    response = client.post("/press-warnings", json={"id": "cross-ionization-gauge", "status": "active", "state": state})
+    assert response.json["warnings"][0]["state"] == "air"
+    identify(client)
+    presses = [{"id": name, "status": value} for name, value in state.items()]
+    presses.append({"id": "cross-ionization-gauge", "status": "active"})
+    assert client.post("/practice/save", json={"accept_layout": True, "presses": presses}).status_code == 409
+    assert "mizuno-station" not in client.get("/elements-state").json
+
+
+def test_same_second_layout_event_keeps_its_geometry_and_sealed_memory(tmp_path):
+    stamp = "2026-01-02 12:00:00"
+    log = tmp_path / "logs.csv"
+    changes = [{"id": "mizuno-station", "status": "active"}, {"id": "GVC", "status": "active"},
+               {"id": "TMPC", "status": "active"}, {"id": "GVC", "status": "inactive"}]
+    save_log_csv({"timestamp": stamp, "id": "GVU", "status": "active", "user": "operator"}, log)
+    save_log_csv({"timestamp": stamp, "id": "GVC", "status": "inactive", "user": "operator",
+                  "changes": json.dumps(changes), "note": "practice sequence"}, log)
+    client = make_app(tmp_path).test_client()
+    for index in (0, 1):
+        query = {"at": stamp, "event": index}
+        prediction = client.get("/predicted-vacuum", query_string=query).json
+        svg = client.get("/state.svg", query_string=query).data
+        assert (b'id="TMPC"' in svg) == bool(index)
+        if index:
+            assert prediction["sealed"]["cross-vessel"]["was"] == "cross-high-vacuum"
+        else:
+            assert "cross-vessel" not in prediction["volumes"]
 
 
 def test_diagram_snapshot_contains_matching_state_and_prediction_without_writes(app, client):
@@ -140,9 +234,9 @@ def test_dark_svg_is_public_and_theme_reads_do_not_write(app, client):
 
 def test_release_version_is_single_sourced_and_visible(client):
     project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == __version__ == "0.30.0"
-    assert client.get("/version").json == {"name": "pihti", "version": "0.30.0"}
-    assert b"v0.30.0" in client.get("/").data
+    assert project["project"]["version"] == __version__ == "0.31.0"
+    assert client.get("/version").json == {"name": "pihti", "version": "0.31.0"}
+    assert b"v0.31.0" in client.get("/").data
 
 
 def test_session_signing_key_is_machine_private_and_persistent(monkeypatch, tmp_path):
@@ -2881,7 +2975,7 @@ def test_a_change_costs_one_request_and_one_redraw(client):
         encoding="utf-8"
     )
     assert "applyState(vacuumState, undefined, result.prediction)" in script
-    assert "function applyState(state, moment, prediction)" in script
+    assert "function applyState(state, moment, prediction, eventIndex)" in script
 
 
 # --- Sealed off is a remembered, dated state (0.17.0) ------------------------

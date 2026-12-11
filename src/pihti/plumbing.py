@@ -706,7 +706,9 @@ def sealed_readings(
     return readings
 
 
-_FAMILY = {"upstream-high-vacuum": "high-vacuum", "downstream-high-vacuum": "high-vacuum"}
+_FAMILY = {role: "high-vacuum" for role in (
+    "upstream-high-vacuum", "downstream-high-vacuum", "cross-high-vacuum",
+)}
 
 
 def _agreed_side(plumbing: dict, sides: list[str]) -> str:
@@ -1083,6 +1085,7 @@ def predict(
         if name in volumes
     }
     return {
+        **({"layout": plumbing["layout"]} if "layout" in plumbing else {}),
         "unroughed": sorted(unroughed),
         "turbo_pumped": sorted(turbo_pumped),
         "volumes": by_volume,
@@ -1241,7 +1244,7 @@ def _exposure(verdict: str) -> int:
 
 def oil_warnings(plumbing: dict, state: dict, verdicts: dict, sealed: dict, memory: dict) -> list[dict]:
     """Owner advisory: stopped oil rotary with vacuum at its inlet, live or held."""
-    vacuum = {ROUGH, "upstream-high-vacuum", "downstream-high-vacuum"}
+    vacuum = {ROUGH, *_FAMILY}
     found = []
     for pump in plumbing.get("pumps") or []:
         if not pump.get("oil_sealed") or _is(state, pump["id"], "active"):

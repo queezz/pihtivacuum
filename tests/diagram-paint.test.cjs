@@ -16,7 +16,7 @@ function fixture() {
         style: new Proxy({}, {set(object, key, value) { writes.push([id, key, value]); object[key] = value; return true; }})
     }]));
     const context = vm.createContext({
-        elementsConfig: [{id: 'valve', colors: {active: 'green'}}, {id: 'gauge', colors: {active: 'amber'}}],
+        drawnLayout: "standard", elementsConfig: [{id: 'valve', colors: {active: 'green'}}, {id: 'gauge', colors: {active: 'amber'}}],
         plumbing: {}, predictionPending: false, vacuumState: {}, lastPrediction: null,
         window: {historyMode: true}, console: {error() {}},
         document: {getElementById: id => id === 'diagram-container' ? container : elements[id]},

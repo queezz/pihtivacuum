@@ -5,7 +5,7 @@
 {% block extra_head %}{% if power_history %}<link rel="stylesheet" href="{{ asset('css/power.css') }}">{% else %}{% include 'diagram_preloads.html' %}{% endif %}{% endblock %}
 
 {% block content %}
-<script>window.historyMode = true; window.powerHistory = {{ "true" if power_history else "false" }};</script>
+<script>window.historyMode = true; window.powerHistory = {{ "true" if power_history else "false" }};{% if not power_history %} window.vacuumLayoutLabels = {{ layout_labels|tojson }};{% endif %}</script>
 <div class="page">
     <aside class="rail rail-left" id="history-controls" aria-label="History controls">
         <button class="drawer-close" type="button">Close</button>

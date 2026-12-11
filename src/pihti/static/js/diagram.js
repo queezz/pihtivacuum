@@ -2,6 +2,9 @@
     "use strict";
 
     const SVG_NS = "http://www.w3.org/2000/svg";
+    const layoutControl = "mizuno-station";
+    const layouts = new Map();
+    let drawnLayout = "standard";
     let elementsConfig = [];
     let guideConfig = {guides: []};
     /* Facts about this rig that are not valve positions and cannot be read off
@@ -59,7 +62,7 @@
      * been removed, and inventing a name for it would be worse than saying so.
      * History reads this through `window.pihtiElementName`. */
     function elementName(id) {
-        return nameById[id] || "";
+        return nameById[id] || window.vacuumLayoutLabels?.[id] || "";
     }
 
     function displayName(id) {
@@ -192,7 +195,7 @@
             // No state file, no history, no round trip but the one that asks
             // the same predictor what the copy now looks like.
             if (practiceOn) {
-                practicePresses.push({id: element.id, status: newStatus});
+                practicePresses.push({id: element.id, status: newStatus, memoryBefore: practiceMemory});
                 vacuumState = {...vacuumState, [element.id]: newStatus};
                 await refreshPractice();
                 startPracticeTimer();
@@ -202,7 +205,7 @@
             const response = await fetch("/update", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({id: element.id, status: newStatus})
+                body: JSON.stringify({id: element.id, status: newStatus, layout: drawnLayout})
             });
             const result = await response.json().catch(() => ({}));
             if (!response.ok) {
@@ -210,7 +213,7 @@
                 if (result.requires_practice) {
                     await setPractice(true);
                     practiceWarningHold = true;
-                    practicePresses.push({id: element.id, status: newStatus});
+                    practicePresses.push({id: element.id, status: newStatus, memoryBefore: practiceMemory});
                     vacuumState = {...vacuumState, [element.id]: newStatus};
                     await refreshPractice();
                     renderPractice();
@@ -244,7 +247,7 @@
             element.addEventListener("mouseenter", (event) => showTooltip(tooltip, event, displayName(id)));
             element.addEventListener("mouseleave", () => { tooltip.style.display = "none"; });
         });
-        container.addEventListener("click", (event) => {
+        container.querySelector("svg").addEventListener("click", (event) => {
             let target = event.target;
             while (target && target !== container && !configById[target.id]) target = target.parentElement;
             if (!target || target === container || !configById[target.id]) return;
@@ -1364,17 +1367,19 @@
     }
 
     let predictionRequest = 0;
-    async function refreshPrediction(moment, state = vacuumState) {
+    let paintGeneration = 0;
+    async function refreshPrediction(moment, state = vacuumState, eventIndex) {
         if (!plumbing || (predictionPending && !window.historyMode)) return;
         if (window.historyMode && !moment) return;
         const request = ++predictionRequest;
         predictionPending = true;
         try {
-            const query = moment ? `?at=${encodeURIComponent(moment)}` : "";
+            const eventQuery = Number.isInteger(eventIndex) ? `&event=${eventIndex}` : "";
+            const query = moment ? `?at=${encodeURIComponent(moment)}${eventQuery}` : "";
             const response = await fetch(`/predicted-vacuum${query}`);
             if (!response.ok) throw new Error("Prediction unavailable");
             const result = await response.json();
-            if (request === predictionRequest) applyState(state, moment, result);
+            if (request === predictionRequest) await applyState(state, moment, result);
         } catch (error) {
             if (request === predictionRequest) diagramLoadFailed();
             console.error("Predicted vacuum state could not be read", error);
@@ -1383,14 +1388,33 @@
         }
     }
 
-    function applyState(state, moment, prediction) {
+    async function applyState(state, moment, prediction, eventIndex) {
+        const generation = ++paintGeneration;
         if (!elementsConfig.length) return;
         // Resolve the prediction first. No intermediate operator palette may
         // paint while that request is outstanding, including History replay.
-        if (!prediction) return refreshPrediction(moment, state);
+        if (!prediction) return refreshPrediction(moment, state, eventIndex);
         // Everything the prediction fills — every valve, and the five bodies —
         // is the prediction's to paint (0.15.0). Painting the operator palette
         // over it first and correcting it a moment later is what a flicker is.
+        const layout = prediction.layout || "standard";
+        if (layout !== drawnLayout) {
+            const container = document.getElementById("diagram-container");
+            container.dataset.paint = "loading";
+            container.setAttribute("aria-busy", "true");
+            try {
+                const resources = await drawingResources(layout);
+                if (generation !== paintGeneration) return;
+                mountDrawing(layout, resources);
+                applyDiagramTheme();
+                attachElementListeners();
+            } catch (error) {
+                if (generation !== paintGeneration) return;
+                lastPrediction = null;
+                diagramLoadFailed();
+                throw error;
+            }
+        }
         const predicted = prediction.elements || {};
         elementsConfig.forEach((element) => {
             // The Line configuration sets this element's fill in
@@ -1413,6 +1437,7 @@
         const container = document.getElementById("diagram-container");
         container.dataset.paint = "ready";
         container.setAttribute("aria-busy", "false");
+        if (!window.historyMode) renderLayout();
     }
 
     function diagramLoadFailed() {
@@ -1449,19 +1474,80 @@
      * Both travel to the server and back: the predictor has been state in,
      * prediction out since 0.17.0 exactly so this could run over a copy, and
      * the recorded memory never moves while a rehearsal is going on. */
+    let practiceRequest = 0;
     async function refreshPractice() {
+        const request = ++practiceRequest;
+        const state = vacuumState;
         try {
             const response = await fetch("/practice/prediction", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
                 body: JSON.stringify({state: vacuumState, memory: practiceMemory})
             });
-            if (!response.ok) return;
+            if (!response.ok) throw new Error("Practice prediction unavailable");
             const result = await response.json();
+            if (request !== practiceRequest || !practiceOn || state !== vacuumState) return;
             practiceMemory = result.memory || practiceMemory;
-            applyState(vacuumState, undefined, result.prediction);
+            await applyState(state, undefined, result.prediction);
         } catch (error) {
+            if (request !== practiceRequest || !practiceOn) return;
+            lastPrediction = null;
+            diagramLoadFailed();
+            stopPracticeTimer();
             console.error("The practised state could not be predicted", error);
+        }
+    }
+
+    function layoutOf(state) {
+        return normalizedStatus(state?.[layoutControl]) === "active" ? "mizuno" : "standard";
+    }
+
+    function tryingLayout() {
+        return practicePresses.some(press => press.id === layoutControl);
+    }
+
+    function renderLayout() {
+        const select = document.getElementById("vacuum-layout");
+        if (!select) return;
+        select.value = layoutOf(vacuumState);
+        select.disabled = !window.pihtiDiagramReady;
+        const trial = tryingLayout();
+        document.getElementById("layout-note").textContent = trial
+            ? (select.value === "mizuno" ? "ICF70 cross with GV-L, GVC and TMP 3." : "Plasma vessel and QMS vessel.")
+            : "Recorded layout. Select another to try it in Practice.";
+        document.getElementById("line-mode-note").hidden = trial;
+        document.querySelectorAll("[data-line-mode]").forEach(button => {
+            button.disabled = !operatorIdentified || trial;
+        });
+    }
+
+    function applyTrialPress(state, press) {
+        state[press.id] = press.status;
+        if (press.id === layoutControl && press.status === "inactive") {
+            for (const id of stationControls) delete state[id];
+        }
+    }
+
+    async function tryLayout(event) {
+        const next = event.target.value;
+        if (isInteracting || next === layoutOf(vacuumState)) { renderLayout(); return; }
+        isInteracting = true;
+        try {
+            // Load the proposed drawing before changing the rehearsal.
+            await drawingResources(next);
+            if (!practiceOn) await setPractice(true);
+            stopPracticeTimer();
+            const press = {id: layoutControl, status: next === "mizuno" ? "active" : "inactive", memoryBefore: practiceMemory};
+            practicePresses.push(press);
+            vacuumState = {...vacuumState};
+            applyTrialPress(vacuumState, press);
+            await refreshPractice();
+        } catch (error) {
+            window.alert("The layout could not be loaded. Try again.");
+        } finally {
+            isInteracting = false;
+            renderPractice();
+            renderLayout();
         }
     }
 
@@ -1488,7 +1574,18 @@
         save.textContent = count
             ? `Save ${count} press${count === 1 ? "" : "es"} to history`
             : "Save to history";
-        save.disabled = !count;
+        if (tryingLayout()) {
+            const equipment = practicePresses.filter(press => press.id !== layoutControl).length;
+            save.textContent = equipment ? `Accept layout + ${equipment} change${equipment === 1 ? "" : "s"}` : "Accept layout";
+            note.textContent = operatorIdentified
+                ? "Accept when the layout and equipment states match the rig."
+                : "Choose an operator before starting a trial you want to record.";
+            banner.textContent = `Trying the ${layoutOf(vacuumState) === "mizuno" ? "Mizuno three-vessel station" : "standard two-vessel line"} in Practice.`;
+        } else {
+            banner.textContent = "Practising. This drawing is a copy, not the record.";
+        }
+        save.disabled = !count || !operatorIdentified || !lastPrediction;
+        renderLayout();
         undo.disabled = !count;
         renderPracticeCountdown();
     }
@@ -1496,6 +1593,10 @@
     function renderPracticeCountdown() {
         const line = document.getElementById("practice-timer");
         if (!line) return;
+        if (tryingLayout()) {
+            line.textContent = "Automatic saving is paused.";
+            return;
+        }
         if (practiceUnsaved() && practiceWarningHold) {
             line.textContent = "Automatic saving paused; Undo or review and Save.";
             return;
@@ -1524,7 +1625,7 @@
      * appears until after the press lands — so the timer waits its turn rather
      * than saving a sequence somebody is still deciding about. */
     function startPracticeTimer() {
-        if (practiceWarningHold) { stopPracticeTimer(); return; }
+        if (practiceWarningHold || tryingLayout() || !lastPrediction) { stopPracticeTimer(); return; }
         practiceDeadline = Date.now() + practiceAutosaveSeconds * 1000;
         if (practiceTick === null) {
             practiceTick = window.setInterval(() => {
@@ -1536,16 +1637,22 @@
         renderPracticeCountdown();
     }
 
-    async function savePractice(auto, acknowledgeWarnings = false) {
+    async function savePractice(auto, acknowledgeWarnings = false, accepted = false) {
         if (!practicePresses.length || isInteracting) return;
-        if (auto && practiceWarningHold) return;
-        const presses = practicePresses.slice();
+        const layoutTrial = tryingLayout();
+        if (!lastPrediction || (auto && (practiceWarningHold || layoutTrial))) return;
+        if (layoutTrial && !accepted) {
+            const label = layoutOf(vacuumState) === "mizuno" ? "Mizuno station with GV-L, GVC and TMP 3" : "standard two-vessel line";
+            if (!window.confirm(`Does the rig match the ${label}? Accept this layout and record the practised changes in History?`)) return;
+        }
+        const presses = practicePresses.map(({id, status}) => ({id, status}));
         isInteracting = true;
         try {
             const response = await fetch("/practice/save", {
                 method: "POST",
                 headers: {"Content-Type": "application/json"},
-                body: JSON.stringify({presses, auto: Boolean(auto), acknowledge_warnings: acknowledgeWarnings})
+                body: JSON.stringify({presses, auto: Boolean(auto), acknowledge_warnings: acknowledgeWarnings,
+                    layout: layoutOf(practiceRecorded), accept_layout: layoutTrial})
             });
             const result = await response.json().catch(() => ({}));
             if (!response.ok) {
@@ -1556,18 +1663,18 @@
                     renderPractice();
                     if (!auto && window.confirm(warningText(result.warnings) + "\n\nRecord this reviewed sequence anyway? This records the diagram only.")) {
                         isInteracting = false;
-                        await savePractice(false, true);
+                        await savePractice(false, true, layoutTrial);
                     }
                 } else window.alert(result.error || "The practised sequence could not be recorded.");
                 return;
             }
-            // Recorded: the copy and the record are the same thing again, and
-            // practice stays on with nothing waiting.
+            // An accepted installation becomes the live view on this client too.
+            if (layoutTrial) practiceOn = false;
             practicePresses = [];
             practiceWarningHold = false;
             practiceMemory = null;
-            practiceRecorded = result.state || vacuumState;
-            vacuumState = {...practiceRecorded};
+            vacuumState = {...(result.state || vacuumState)};
+            practiceRecorded = practiceOn ? {...vacuumState} : null;
             stopPracticeTimer();
             applyState(vacuumState, undefined, result.prediction);
             renderPractice();
@@ -1579,12 +1686,14 @@
     }
 
     async function undoPractice() {
-        if (!practicePresses.length) return;
-        practicePresses.pop();
+        if (!practicePresses.length || isInteracting) return;
+        isInteracting = true;
+        const undone = practicePresses.pop();
         vacuumState = {...practiceRecorded};
-        practicePresses.forEach((press) => { vacuumState[press.id] = press.status; });
-        practiceMemory = null;
+        practicePresses.forEach(press => applyTrialPress(vacuumState, press));
+        practiceMemory = undone.memoryBefore || null;
         await refreshPractice();
+        isInteracting = false;
         if (practicePresses.length) startPracticeTimer();
         else stopPracticeTimer();
         renderPractice();
@@ -1593,12 +1702,24 @@
     /* Discard puts the recorded state back and cancels the timer with it: a
      * sequence somebody threw away must not come back a minute later. */
     async function discardPractice() {
-        practicePresses = [];
-        practiceMemory = null;
-        vacuumState = {...practiceRecorded};
-        stopPracticeTimer();
-        await refreshPractice();
-        renderPractice();
+        if (isInteracting) return;
+        isInteracting = true;
+        try {
+            const live = await readDiagramJSON("/diagram-state");
+            if (tryingLayout()) practiceOn = false;
+            practiceWarningHold = false;
+            practicePresses = [];
+            practiceMemory = null;
+            stopPracticeTimer();
+            practiceRecorded = live.state;
+            vacuumState = {...live.state};
+            await applyState(vacuumState, undefined, live.prediction);
+            renderPractice();
+        } catch (error) {
+            window.alert("The recorded diagram could not be restored. Try Discard again.");
+        } finally {
+            isInteracting = false;
+        }
     }
 
     async function setPractice(on) {
@@ -1634,7 +1755,11 @@
         if (Number(settings.autosave_seconds) > 0) {
             practiceAutosaveSeconds = Number(settings.autosave_seconds);
         }
-        toggle.addEventListener("change", () => setPractice(toggle.checked));
+        toggle.addEventListener("change", () => {
+            if (isInteracting) renderPractice();
+            else setPractice(toggle.checked);
+        });
+        document.getElementById("vacuum-layout").addEventListener("change", tryLayout);
         document.getElementById("practice-save")?.addEventListener("click", () => savePractice(false));
         document.getElementById("practice-undo")?.addEventListener("click", undoPractice);
         document.getElementById("practice-discard")?.addEventListener("click", discardPractice);
@@ -1658,7 +1783,7 @@
             // in flight. Never paint the record over that local rehearsal.
             if (practiceOn || isInteracting) return;
             vacuumState = result.state;
-            applyState(vacuumState, undefined, result.prediction);
+            await applyState(vacuumState, undefined, result.prediction);
         } catch (error) {
             diagramLoadFailed();
             console.error("Diagram state refresh failed", error);
@@ -1795,34 +1920,55 @@
         });
     }
 
+    const stationControls = new Set();
+    function drawingResources(layout) {
+        if (!layouts.has(layout)) {
+            const stamp = encodeURIComponent(document.body.dataset.assetVersion || "");
+            const query = `?v=${stamp}` + (layout === "mizuno" ? "&layout=mizuno" : "");
+            const file = layout === "mizuno" ? "mizuno/diagram.svg" : "diagram.svg";
+            const resources = Promise.all([
+                fetch(`/static/${file}?v=${stamp}`).then(response => {
+                    if (!response.ok) throw new Error("Drawing unavailable");
+                    return response.text();
+                }),
+                readDiagramJSON("/elements-config" + query),
+                readDiagramJSON("/plumbing" + query)
+            ]).catch(error => { layouts.delete(layout); throw error; });
+            layouts.set(layout, resources);
+        }
+        return layouts.get(layout);
+    }
+
+    function mountDrawing(layout, [svgText, config, map]) {
+        const container = document.getElementById("diagram-container");
+        container.querySelector("svg")?.remove();
+        container.insertAdjacentHTML("afterbegin", svgText);
+        container.querySelectorAll(".non-clickable").forEach(element => { element.style.pointerEvents = "none"; });
+        if (layout === "mizuno") {
+            const standardIds = new Set(elementsConfig.map(item => item.id));
+            config.filter(item => !standardIds.has(item.id)).forEach(item => stationControls.add(item.id));
+        }
+        elementsConfig = config;
+        Object.assign(nameById, Object.fromEntries(config.filter(item => item.label).map(item => [item.id, item.label])));
+        plumbing = lightPlumbing = map;
+        drawnLayout = layout;
+        lastPrediction = null;
+        authoredWidth.clear();
+        authoredFill.clear();
+        surfacePaints.clear();
+    }
+
     async function loadDiagram() {
         const container = document.getElementById("diagram-container");
         if (!container) return;
-        // Stamped with the release so the browser may keep it: the drawing is
-        // 185 kB and every tab that shows it used to re-fetch it.
-        const stamp = document.body.dataset.assetVersion || "";
-        const [svgText, config, map, live, guides, user, context, settings] = await Promise.all([
-            fetch(`/static/diagram.svg?v=${encodeURIComponent(stamp)}`).then(response => {
-                if (!response.ok) throw new Error("Drawing unavailable");
-                return response.text();
-            }),
-            readDiagramJSON(`/elements-config?v=${encodeURIComponent(stamp)}`),
-            readDiagramJSON(`/plumbing?v=${encodeURIComponent(stamp)}`),
+        const [resources, live, user, context, settings] = await Promise.all([
+            drawingResources("standard"),
             window.historyMode ? null : readDiagramJSON("/diagram-state"),
-            null,
             window.historyMode ? null : readDiagramJSON("/get_current_user"),
             window.historyMode ? null : readDiagramJSON("/operation-context"),
             window.historyMode ? null : readDiagramJSON("/practice/settings").catch(() => ({}))
         ]);
-        // Everything needed for the first live paint is now in memory. The
-        // remaining setup and paint run in one task, before the browser draws.
-        container.insertAdjacentHTML("afterbegin", svgText);
-        document.querySelectorAll(".non-clickable").forEach((element) => { element.style.pointerEvents = "none"; });
-        elementsConfig = config;
-        nameById = Object.fromEntries(
-            elementsConfig.filter((item) => item.label).map((item) => [item.id, item.label])
-        );
-        plumbing = map;
+        mountDrawing("standard", resources);
         renderVacuumLegend();
         setupBandToggle();
         setupThemeToggle();
@@ -1846,10 +1992,11 @@
         setupLineModes(context);
         setupPractice(settings);
         vacuumState = live.state;
-        applyState(vacuumState, undefined, live.prediction);
-        attachElementListeners();
+        if (live.prediction.layout !== "mizuno") attachElementListeners();
+        await applyState(vacuumState, undefined, live.prediction);
         window.pihtiDiagramReady = true;
         document.dispatchEvent(new CustomEvent("pihti:diagram-ready"));
+        renderLayout();
         window.setInterval(fetchAndUpdateStates, 5000);
     }
 

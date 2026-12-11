@@ -26,6 +26,14 @@ Under the drawing, one line per vessel says in words what the prediction finds i
 
 The same prediction also warns before a press. When a press would newly let gas or vent air reach an ionization gauge that is switched on, or vent air reach a turbo pump that is marked running, the confirm box carries a sentence saying so above the question — and an element with no confirm box of its own still asks when there is something to say. The answer is read from a copy of the entered state with the press applied, so only what the press makes *worse* is mentioned. **It is a prediction from the valve positions, never an interlock:** it reads no pressure, refuses no press, and protects no hardware.
 
+## Try a different vacuum layout
+
+The **Vacuum layout** selector opens on the recorded rig. A new installation or an older state file opens on **Standard · two vessels**. Select your operator name, then choose **Mizuno · three vessels** to try the proposed station in Practice. It adds the ICF70 cross, its large gate valve GV-L, turbo inlet L-valve GVC, TMP 3 and backing rotary RP 3. Opening GVC onto a running TMP 3 colours the cross teal. GV-L determines whether that pump can also reach the plasma vessel.
+
+The trial starts from the current equipment annotations. **Undo** reverses one press. **Discard** restores the recorded rig. When the drawing matches the physical assembly, **Accept layout** records the layout and rehearsed changes as one signed Vacuum History event. The Practice timer stays paused during a layout trial. To record removal of the station, select **Standard · two vessels** and accept it the same way. Earlier History entries and their SVG exports use the layout recorded at the time.
+
+![Practice with the ICF70 cross on TMP 3, the plasma vessel on TMPU and the QMS vessel on TMPD](docs/mizuno-layout-practice.png)
+
 ## Run and test
 
 Use the external environment; do not create a virtual environment or runtime data inside this Dropbox repository.

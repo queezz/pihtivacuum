@@ -62,6 +62,17 @@ test('missing or unavailable memory falls back to latest', async () => {
     assert.equal((await open({storageThrows: true})).applied().moment, events[1].ts);
 });
 
+test('layout changes in the same second keep distinct History and SVG links', async () => {
+    const rows = [events[0], {...events[0], id: 'mizuno-station', state: true}];
+    const stamp = encodeURIComponent(rows[0].ts);
+    for (const [index, state] of ['inactive', 'active'].entries()) {
+        const page = await open({rows, search: `?at=${stamp}&event=${index}`, stateNow: {}});
+        assert.equal(page.applied().state['mizuno-station'], state);
+        assert.equal(new URLSearchParams(page.address().split('?')[1]).get('event'), String(index));
+        assert.equal(page.get('moment-image-link').href, `/state.svg?at=${stamp}&event=${index}`);
+    }
+});
+
 test('day selection reconstructs its final state and carries it over an empty day', async () => {
     const page = await open();
     page.selectDay('2026-09-09');
