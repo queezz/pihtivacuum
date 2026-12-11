@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.31.1
+
+- Injected gas warns an active ion gauge. Turbos pump process gas and continue to warn for vent air. A connected pump replaces the old gas entry after feed shutoff. Older volume memories are rebuilt from recorded presses, including intermediate roughing steps inside a Practice save.
+- TMP 3 reads lemon yellow in the dark diagram and teal in the light diagram. The cross IG can be toggled directly on its letters. The six added station captions have been removed, with equipment names available on hover.
+
 ## 0.31.0
 
 - Vacuum can try the optional Mizuno three-vessel station in Practice. GV-L isolates the ICF70 cross, and running TMP 3 colours its reachable volume teal.

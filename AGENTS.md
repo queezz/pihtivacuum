@@ -9,9 +9,19 @@ Only explicit, operator-confirmed acceptance records a physical layout change.
 A layout trial never autosaves. Record acceptance and its equipment changes
 as one Vacuum event. Historical predictions and SVGs use that event's layout.
 Returning to the standard line clears the removed station's equipment marks.
-The cross has its own teal high vacuum when a running TMP 3 reaches it.
+The cross has its own high-vacuum colour when a running TMP 3 reaches it:
+teal on the light diagram and lemon yellow on the dark diagram. The station
+uses hover hints for equipment names. The IG marking passes clicks to the gauge.
 
 ## Withdrawn operations and unroughed turbo exposure (owner, 2026-10-01; 0.28.0)
+
+**Process-gas correction (owner, 2026-12-11, 0.31.1).** Injecting process gas
+is normal operation. Live or remembered process gas alone triggers an active
+ion-gauge warning only. Turbos still warn for reachable vent air, including
+remembered unroughed air. Once the gas path closes, a connected running pump
+replaces the old gas in that volume's memory. Isolation then holds the most
+recent contents. History advances memory at each press inside a saved sequence.
+This supersedes the gas-only turbo warnings described below.
 
 Operation guides are withdrawn from the Vacuum surface: no Operations controls, Current guide card or guide fetch. Earlier claims that the guides are confirmed no longer authorize exposing them. Line configuration and Practice remain.
 

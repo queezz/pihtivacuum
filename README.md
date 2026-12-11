@@ -2,7 +2,7 @@
 
 PIHTI is a LAN-native, operator-annotated vacuum-system diagram with state history and control-unit plots. The diagram is an operating aid, not a control panel, pressure measurement, safety interlock, or source of hardware truth.
 
-Current release: **0.19.2**. The same version appears in the navigation bar and at `/version`.
+The navigation bar and `/version` show the running release.
 
 ## What the landing page does
 
@@ -26,9 +26,11 @@ Under the drawing, one line per vessel says in words what the prediction finds i
 
 The same prediction also warns before a press. When a press would newly let gas or vent air reach an ionization gauge that is switched on, or vent air reach a turbo pump that is marked running, the confirm box carries a sentence saying so above the question — and an element with no confirm box of its own still asks when there is something to say. The answer is read from a copy of the entered state with the press applied, so only what the press makes *worse* is mentioned. **It is a prediction from the valve positions, never an interlock:** it reads no pressure, refuses no press, and protects no hardware.
 
+During process-gas injection, an active ionization gauge warns if gas reaches it. A running turbo pumps the gas. When the feed closes, the diagram follows the pumps still connected to each vessel. Closing the gate then records the vessel’s last predicted contents and the new isolation time.
+
 ## Try a different vacuum layout
 
-The **Vacuum layout** selector opens on the recorded rig. A new installation or an older state file opens on **Standard · two vessels**. Select your operator name, then choose **Mizuno · three vessels** to try the proposed station in Practice. It adds the ICF70 cross, its large gate valve GV-L, turbo inlet L-valve GVC, TMP 3 and backing rotary RP 3. Opening GVC onto a running TMP 3 colours the cross teal. GV-L determines whether that pump can also reach the plasma vessel.
+The **Vacuum layout** selector opens on the recorded rig. A new installation or an older state file opens on **Standard · two vessels**. Select your operator name, then choose **Mizuno · three vessels** to try the proposed station in Practice. It adds the ICF70 cross, its large gate valve GV-L, turbo inlet L-valve GVC, TMP 3 and backing rotary RP 3. Opening GVC onto a running TMP 3 colours the cross teal on the light diagram and lemon yellow on the dark diagram. Hover over a component for its name. GV-L determines whether that pump can also reach the plasma vessel.
 
 The trial starts from the current equipment annotations. **Undo** reverses one press. **Discard** restores the recorded rig. When the drawing matches the physical assembly, **Accept layout** records the layout and rehearsed changes as one signed Vacuum History event. The Practice timer stays paused during a layout trial. To record removal of the station, select **Standard · two vessels** and accept it the same way. Earlier History entries and their SVG exports use the layout recorded at the time.
 

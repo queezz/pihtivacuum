@@ -112,7 +112,7 @@
     "color": "#007f8c",
     "meaning": "TMP 3 pumps the cross side"
   },
-  "dark_color": "#16a3b8",
+  "dark_color": "#f0e85c",
   "controls": [
     {
       "id": "GVL",
@@ -160,25 +160,5 @@
       },
       "confirmToggle": false
     }
-  ],
-  "dark_surfaces": {
-    "cross-label-1": {
-      "fill": "#d6e3ec"
-    },
-    "cross-label-2": {
-      "fill": "#d6e3ec"
-    },
-    "cross-label-3": {
-      "fill": "#d6e3ec"
-    },
-    "cross-label-4": {
-      "fill": "#d6e3ec"
-    },
-    "cross-label-5": {
-      "fill": "#d6e3ec"
-    },
-    "cross-label-6": {
-      "fill": "#d6e3ec"
-    }
-  }
+  ]
 }

@@ -120,7 +120,7 @@
     function warningText(warnings) {
         const sentences = [];
         const gauges = warnings.filter((item) => item.kind === "gauge");
-        const turbos = warnings.filter((item) => item.kind === "turbo");
+        const turbos = warnings.filter((item) => item.kind === "turbo" && item.state === "air");
         if (gauges.length) {
             const states = new Set(gauges.map((item) => item.state));
             const what = states.has("air") && states.has("gas")
@@ -131,13 +131,7 @@
             )}, ${gauges.length > 1 ? "which are" : "which is"} switched on. Switch it off before admitting gas or air.`);
         }
         if (turbos.length) {
-            // Gas that skipped every needle valve and mass-flow controller is
-            // "unmetered"; gas held where no turbo was pumping it is "unroughed".
-            // Metered process gas never reaches this sentence (owner, 2026-10-07).
-            const kinds = new Set(turbos.map((item) => item.state === "air" ? "air"
-                : item.unmetered ? "unmetered gas" : "unroughed gas"));
-            const exposure = ["air", "unmetered gas", "unroughed gas"].filter((word) => kinds.has(word)).join(" or ");
-            sentences.push(`Warning, predicted from the valve positions: ${exposure} reaches the ${joinWords(
+            sentences.push(`Warning, predicted from the valve positions: air reaches the ${joinWords(
                 turbos.map((item) => inSentence(displayName(item.id)))
             )}, ${turbos.length > 1 ? "which are" : "which is"} marked running.`);
         }
@@ -1941,6 +1935,8 @@
 
     function mountDrawing(layout, [svgText, config, map]) {
         const container = document.getElementById("diagram-container");
+        const tooltip = document.getElementById("tooltip");
+        if (tooltip) tooltip.style.display = "none";
         container.querySelector("svg")?.remove();
         container.insertAdjacentHTML("afterbegin", svgText);
         container.querySelectorAll(".non-clickable").forEach(element => { element.style.pointerEvents = "none"; });

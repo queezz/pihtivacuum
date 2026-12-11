@@ -369,16 +369,13 @@ def memory_timeline(
         while cursor < len(modes) and modes[cursor][0] <= event["ts"]:
             mode = modes[cursor][1]
             cursor += 1
-        # Installing and then isolating a volume in one rehearsal can give it
-        # a remembered vacuum. Replay those presses in order, with one snapshot.
-        changes = event["changes"]
-        replay_trial = any(change["id"] == LAYOUT_CONTROL for change in changes)
-        for index, change in enumerate(changes):
+        # A roughing path can open and close inside one saved Practice event.
+        # Advance memory at each press, just as the live save does.
+        for change in event["changes"]:
             state[change["id"]] = "active" if change["state"] else "inactive"
-            if replay_trial or index == len(changes) - 1:
-                mapping = layouts.map_for(state)
-                prediction = plumbing_map.predict(mapping, state, mode, memory=memory, now=event["ts"])
-                memory = plumbing_map.update_memory(mapping, memory, prediction, event["ts"])
+            mapping = layouts.map_for(state)
+            prediction = plumbing_map.predict(mapping, state, mode, memory=memory, now=event["ts"])
+            memory = plumbing_map.update_memory(mapping, memory, prediction, event["ts"])
         snapshots.append(memory)
     return snapshots
 
@@ -565,12 +562,15 @@ def create_app(test_config: dict | None = None) -> Flask:
     # `/state` keeps answering with valves alone — the memory is not an element
     # and no page should have to skip it.
     elements_state: dict[str, str] = apply_id_aliases_to_state(
-        {key: value for key, value in _stored_state.items() if key != plumbing_map.MEMORY_KEY}
+        {key: value for key, value in _stored_state.items()
+         if key not in (plumbing_map.MEMORY_KEY, plumbing_map.MEMORY_VERSION_KEY)}
     )
     volume_memory: dict = plumbing_map.read_memory(_stored_state)
-    # A memory from before 0.30.0 cannot say whether its gas was being pumped,
-    # so it is replayed from history once, like a memory that is missing.
-    memory_rebuilt = bool(volume_memory) and not plumbing_map.memory_predates_metering(volume_memory)
+    # Older snapshots could retain gas across a pumping step in a Practice save.
+    memory_rebuilt = (
+        _stored_state.get(plumbing_map.MEMORY_VERSION_KEY) == plumbing_map.MEMORY_VERSION
+        and bool(volume_memory) and not plumbing_map.memory_predates_metering(volume_memory)
+    )
     logs = load_logs_from_csv(Path(app.config["LOG_FILE"]))[-MAX_LOGS:]
     element_config = _load_json(Path(app.config["ELEMENTS_CONFIG_FILE"]), [])
     layouts = VacuumLayouts(Path(app.static_folder), element_config)
@@ -807,7 +807,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             linked = [{"id": power_gauges[power_config[change["id"]]["device"]], "status": change["status"]}
                       for change in changes if power_config[change["id"]]["device"] in power_gauges
                       and change["id"] == linked_power_control(power_config[change["id"]]["device"])]
-            rehearsed = dict(elements_state)
+            rehearsed = state_with_memory(elements_state)
             warnings = []
             for change in linked:
                 warnings.extend(item for item in plumbing_map.press_warnings(layouts.map_for(rehearsed), rehearsed, change["id"], change["status"], current_line_mode()) if not item.get("advisory"))
@@ -950,28 +950,29 @@ def create_app(test_config: dict | None = None) -> Flask:
         return snapshots
 
     def live_memory() -> dict:
-        """The memory as it stands now, rebuilt from history the first time.
-
-        A state file written before this release carries no memory, and so does
-        a fresh checkout on another machine. Rather than start blind — every
-        volume "isolated, unknown" until somebody presses something — the log
-        beside it is replayed once, and the answer is written to the state file
-        with the next real change rather than on a read.
-        """
+        """Replay missing or older memory once. The next annotation persists it."""
         nonlocal volume_memory, memory_rebuilt
         if not memory_rebuilt:
             snapshots = replayed_memory()
-            # A stored memory with no history beside it is kept as it is:
-            # replaying nothing would forget what it holds.
-            if len(snapshots) > 1 or not volume_memory:
-                volume_memory = snapshots[-1]
+            if len(snapshots) > 1:
+                # A partial log may never have reached an isolated volume.
+                # Replace earlier evidence only where replay found contents.
+                volumes = layouts.map_for(elements_state)["volumes"]
+                recovered = {**volume_memory, **snapshots[-1]}
+                volume_memory = {key: entry for key, entry in recovered.items() if key in volumes}
             memory_rebuilt = True
         return volume_memory
+
+    def state_with_memory(state, supplied_memory=None) -> dict:
+        memory = (plumbing_map.read_memory({plumbing_map.MEMORY_KEY: supplied_memory})
+                  if isinstance(supplied_memory, dict) else live_memory())
+        return {**state, plumbing_map.MEMORY_KEY: memory}
 
     def save_state() -> None:
         """Valves and memory, in the one file, written together."""
         state_file.parent.mkdir(parents=True, exist_ok=True)
-        payload = {**elements_state, plumbing_map.MEMORY_KEY: live_memory()}
+        payload = {**elements_state, plumbing_map.MEMORY_KEY: live_memory(),
+                   plumbing_map.MEMORY_VERSION_KEY: plumbing_map.MEMORY_VERSION}
         state_file.write_text(json.dumps(payload, indent=4) + "\n", encoding="utf-8")
 
     def remember_now(mode: str | None = None) -> dict:
@@ -1133,7 +1134,8 @@ def create_app(test_config: dict | None = None) -> Flask:
                 }
             )
 
-        warnings = plumbing_map.press_warnings(layouts.map_for(elements_state), elements_state, element_id, status, current_line_mode())
+        warnings = plumbing_map.press_warnings(layouts.map_for(elements_state), state_with_memory(elements_state),
+                                              element_id, status, current_line_mode())
         warnings = [item for item in warnings if not item.get("advisory")]
         if warnings:
             record_warning_attempt(element_id, status, elements_state, warnings)
@@ -1324,15 +1326,12 @@ def create_app(test_config: dict | None = None) -> Flask:
         )
         moment = datetime.now()
         plumbing = layouts.map_for(state)
-        prediction = plumbing_map.predict(
-            plumbing, state, current_line_mode(), memory=memory, now=moment
-        )
-        return jsonify(
-            {
-                "prediction": prediction,
-                "memory": plumbing_map.update_memory(plumbing, memory, prediction, moment),
-            }
-        )
+        mode = current_line_mode()
+        prediction = plumbing_map.predict(plumbing, state, mode, memory=memory, now=moment)
+        next_memory = plumbing_map.update_memory(plumbing, memory, prediction, moment)
+        if next_memory != memory:
+            prediction = plumbing_map.predict(plumbing, state, mode, memory=next_memory, now=moment)
+        return jsonify(prediction=prediction, memory=next_memory)
 
     @app.route("/practice/save", methods=["POST"])
     @operator_required
@@ -1357,8 +1356,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         if data.get("layout", layout_name(elements_state)) != layout_name(elements_state):
             return jsonify(error="The recorded layout changed. Discard this trial and try again."), 409
         changes = []
-        rehearsed = dict(elements_state)
-        rehearsed[plumbing_map.MEMORY_KEY] = live_memory()
+        rehearsed = state_with_memory(elements_state)
         warnings = []
         layout_change = False
         for item in presses:
@@ -1443,6 +1441,7 @@ def create_app(test_config: dict | None = None) -> Flask:
 
     @app.route("/warning-attempt", methods=["POST"])
     @operator_required
+    @with_diagram_lock
     def warning_attempt():
         data = request.get_json(silent=True) or {}
         element_id, status = data.get("id"), data.get("status")
@@ -1451,8 +1450,7 @@ def create_app(test_config: dict | None = None) -> Flask:
             return jsonify({"error": "state must be an object of element ids"}), 400
         if element_id not in layouts.ids[layout_name(state)] or status not in ("active", "inactive") or element_id == linked_valve_id:
             return jsonify(error="Invalid element or status"), 400
-        if isinstance(data.get("memory"), dict):
-            state[plumbing_map.MEMORY_KEY] = plumbing_map.read_memory({plumbing_map.MEMORY_KEY: data["memory"]})
+        state = state_with_memory(state, data.get("memory"))
         warnings = plumbing_map.press_warnings(layouts.map_for(state), state, element_id, status, current_line_mode())
         warnings = [item for item in warnings if not item.get("advisory")]
         if warnings:
@@ -1467,6 +1465,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         return send_file(path, as_attachment=True)
 
     @app.route("/press-warnings", methods=["GET", "POST"])
+    @with_diagram_lock
     def press_warnings():
         """What one press would newly join to gas or vent air, before it is made.
 
@@ -1491,9 +1490,7 @@ def create_app(test_config: dict | None = None) -> Flask:
         practised = practised_state(data.get("state")) if data.get("state") is not None else None
         if data.get("state") is not None and practised is None:
             return jsonify({"error": "state must be an object of element ids"}), 400
-        if practised is not None and isinstance(data.get("memory"), dict):
-            practised[plumbing_map.MEMORY_KEY] = plumbing_map.read_memory({plumbing_map.MEMORY_KEY: data["memory"]})
-        state = practised if practised is not None else elements_state
+        state = state_with_memory(practised if practised is not None else elements_state, data.get("memory"))
         if element_id not in layouts.ids[layout_name(state)] or status not in ("active", "inactive"):
             return jsonify(error="Invalid element or status"), 400
         return jsonify(

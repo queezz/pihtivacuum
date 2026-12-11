@@ -25,13 +25,12 @@ function page() {
 
 const turbo = extra => ({kind: 'turbo', id: 'TMPU', volume: 'plasma-turbo-line', state: 'gas', level: 1, ...extra});
 
-test('gas that skipped every meter is named unmetered, held gas unroughed', () => {
+test('vent air warns turbos and process gas warns the active ion gauge', () => {
     const {warningText} = page();
-    assert.match(warningText([turbo({unmetered: true})]), /: unmetered gas reaches the plasma turbo pump \(TMPU\), which is marked running\./);
-    assert.match(warningText([turbo()]), /: unroughed gas reaches the plasma turbo pump \(TMPU\)/);
-    assert.match(warningText([turbo({state: 'air', level: 2})]), /: air reaches the plasma turbo pump/);
-    const both = warningText([turbo({state: 'air', level: 2}), {...turbo({unmetered: true}), id: 'TMPD'}]);
-    assert.match(both, /: air or unmetered gas reaches the plasma turbo pump \(TMPU\) and QMS turbo pump \(TMPD\), which are marked running\./);
+    assert.equal(warningText([turbo()]), '');
+    const air = turbo({state: 'air', level: 2});
+    assert.match(warningText([air, {...air, id: 'TMPD'}]), /air reaches the plasma turbo pump .* and QMS turbo pump .*which are marked running/);
+    assert.match(warningText([{kind: 'gauge', id: 'IG', state: 'gas'}]), /gas reaches the IG, which is switched on/);
 });
 
 test('metered process gas reads as an operating state in the vessel readout', () => {

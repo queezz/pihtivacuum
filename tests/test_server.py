@@ -134,7 +134,10 @@ def test_mizuno_map_geometry_and_cross_equipment_warnings(client):
     cross = mapping["volumes"]["cross-vessel"]
     assert plumbing_map.box_inside(svg.decode(), cross["vessel"], cross["symbol_box"])
     assert "cross-high-vacuum" not in {v["id"] for v in client.get("/plumbing").json["states"]}
-    assert mapping["dark_palette"]["colours"]["#007f8c"] == "#16a3b8"
+    assert mapping["dark_palette"]["colours"]["#007f8c"] == "#f0e85c"
+    group = ET.fromstring(svg).find(".//*[@id='cross-ionization-gauge-group']")
+    assert group.find("{*}text").get("pointer-events") == "none"
+    assert not any(key.startswith("cross-label-") for key in ids)
     state = {"mizuno-station": "active", "cross-pumpline-vent-valve": "active", "GVC": "active"}
     response = client.post("/press-warnings", json={"id": "cross-ionization-gauge", "status": "active", "state": state})
     assert response.json["warnings"][0]["state"] == "air"
@@ -234,9 +237,9 @@ def test_dark_svg_is_public_and_theme_reads_do_not_write(app, client):
 
 def test_release_version_is_single_sourced_and_visible(client):
     project = tomllib.loads((PROJECT_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
-    assert project["project"]["version"] == __version__ == "0.31.0"
-    assert client.get("/version").json == {"name": "pihti", "version": "0.31.0"}
-    assert b"v0.31.0" in client.get("/").data
+    assert project["project"]["version"] == __version__ == "0.31.1"
+    assert client.get("/version").json == {"name": "pihti", "version": "0.31.1"}
+    assert b"v0.31.1" in client.get("/").data
 
 
 def test_session_signing_key_is_machine_private_and_persistent(monkeypatch, tmp_path):
@@ -1652,8 +1655,8 @@ def test_a_press_that_would_reach_a_live_ion_gauge_warns(client):
     assert [item["id"] for item in into_air] == ["downstream-ionization-gauge"]
 
 
-@pytest.mark.parametrize("held", ["air", "gas"])
-def test_turbo_opened_onto_unroughed_volume_warns_and_stays_warned(client, held):
+def test_turbo_opened_onto_unroughed_air_warns_and_stays_warned(client):
+    held = "air"
     mapping = client.get('/plumbing').json
     state = {'TMPU':'active', plumbing_map.MEMORY_KEY:{'plasma-vessel':{'state':held,'since':None}}}
     warnings = plumbing_map.press_warnings(mapping, state, 'GVU', 'active')
@@ -1670,12 +1673,12 @@ def test_turbo_opened_onto_unroughed_volume_warns_and_stays_warned(client, held)
     assert not any(w['id'] == 'TMPU' for w in plumbing_map.predict(mapping, state, memory=memory)['warnings'])
 
 
-def test_gas_reaching_running_turbo_warns(client):
+def test_pumped_hydrogen_warns_an_active_ion_gauge_only(client):
     mapping = client.get('/plumbing').json
-    state = {'TMPU':'active','hydrogen-bottle':'active','rect44907-1':'active',
-             'gasline-h':'active','gasline-main':'active'}
-    assert any(w['id'] == 'TMPU' and w['state'] == 'gas'
-               for w in plumbing_map.press_warnings(mapping, state, 'GVU', 'active'))
+    state = {'TMPU': 'active', 'GVU': 'active', 'rect44907-1': 'active',
+             'gasline-h': 'active', 'gasline-main': 'active', 'bypass-ionization-gauge': 'active'}
+    warnings = plumbing_map.press_warnings(mapping, state, 'hydrogen-bottle', 'active')
+    assert [(w['id'], w['state']) for w in warnings] == [('bypass-ionization-gauge', 'gas')]
 
 
 def argon_discharge(needle: bool = True) -> dict:
@@ -1765,8 +1768,7 @@ def test_closing_the_metered_gas_path_clears_the_turbo_banner(client, closing):
               for name, entry in memory.items()}
     assert plumbing_map.memory_predates_metering(legacy)
     assert not plumbing_map.memory_predates_metering(memory)
-    if closing != "gasline-main":
-        assert turbo_warnings(plumbing_map.predict(mapping, closed, "open", memory=legacy, now=now))
+    assert not turbo_warnings(plumbing_map.predict(mapping, closed, "open", memory=legacy, now=now))
 
 
 @pytest.mark.parametrize("gas", ["hydrogen", "oxygen"])
@@ -1788,19 +1790,13 @@ def test_gas_through_a_mass_flow_controller_into_a_pumped_vessel_is_metered(clie
         ) == []
 
 
-def test_gas_that_skips_every_meter_still_warns_and_clears_when_shut(client):
-    """The flow calibration valve is not known to be a needle valve.
-
-    Argon through it reaches the plasma vessel by the probe line and the bypass,
-    so a running turbo is warned, worded as unmetered gas; closing the valve
-    ends it, because the turbo was pumping that gas all along.
-    """
+def test_calibration_gas_is_drawn_as_gas_while_its_pump_runs(client):
+    """The calibration route has no declared meter. Its live gas still colours the vessel."""
     mapping = client.get("/plumbing").json
     state = {"TMPU": "active", "GVU": "active", "GVBU": "active", "bypass-l1": "active",
              "argon-bottle": "active"}
     warned = plumbing_map.press_warnings(mapping, state, "flow-calibration-valve", "active", "membrane")
-    assert warned == [{"kind": "turbo", "id": "TMPU", "volume": "plasma-turbo-line",
-                       "state": "gas", "level": 1, "unmetered": True}]
+    assert not warned
     flowing = {**state, "flow-calibration-valve": "active"}
     prediction = plumbing_map.predict(mapping, flowing, "membrane")
     assert prediction["connections"]["plasma-vessel"]["metered_only"] is False
@@ -1808,37 +1804,44 @@ def test_gas_that_skips_every_meter_still_warns_and_clears_when_shut(client):
     memory = plumbing_map.update_memory(
         mapping, memory, plumbing_map.predict(mapping, flowing, "membrane", memory=memory), datetime.now()
     )
-    assert turbo_warnings(plumbing_map.predict(mapping, flowing, "membrane", memory=memory))
+    assert not turbo_warnings(plumbing_map.predict(mapping, flowing, "membrane", memory=memory))
     shut = {**flowing, "flow-calibration-valve": "inactive"}
     assert turbo_warnings(plumbing_map.predict(mapping, shut, "membrane", memory=memory)) == []
 
 
-def test_a_vessel_filled_through_the_needle_valve_still_warns_its_turbo(client):
-    """An unpumped volume opened to a running turbo warns as before (0.28.0).
-
-    Nitrogen let in through the needle valve with GVU shut fills the vessel
-    with nobody pumping it. Opening GVU onto that is a slug of gas, metered or
-    not, and it stays a warning after the needle closes, until the vessel is
-    roughed or shut off again.
-    """
+def test_a_running_pump_replaces_held_gas_after_the_feed_closes(client):
     mapping = client.get("/plumbing").json
-    venting = {"TMPU": "active", **nitrogen_route()}
-    memory = plumbing_map.update_memory(mapping, {}, plumbing_map.predict(mapping, venting, "membrane"), datetime.now())
+    now = datetime(2026, 12, 11, 12)
+    filled = {"TMPU": "active", **nitrogen_route()}
+    memory = plumbing_map.update_memory(mapping, {}, plumbing_map.predict(mapping, filled), now)
     assert memory["plasma-vessel"]["turbo_pumped"] is False
-    warned = plumbing_map.press_warnings(
-        mapping, {**venting, plumbing_map.MEMORY_KEY: memory}, "GVU", "active", "membrane"
-    )
-    assert warned == [{"kind": "turbo", "id": "TMPU", "volume": "plasma-turbo-line",
-                       "state": "gas", "level": 1}]
-    opened = {**venting, "GVU": "active"}
-    memory = plumbing_map.update_memory(
-        mapping, memory, plumbing_map.predict(mapping, opened, "membrane", memory=memory), datetime.now()
-    )
-    assert memory["plasma-vessel"]["turbo_pumped"] is False
-    needle_shut = {**opened, "gasline-ar": "inactive"}
-    assert turbo_warnings(plumbing_map.predict(mapping, needle_shut, "membrane", memory=memory))
-    roughed = {**needle_shut, "Rough-Bypass": "active", "bypass-l2": "active", "GVBU": "active"}
-    assert turbo_warnings(plumbing_map.predict(mapping, roughed, "membrane", memory=memory)) == []
+    shut = {**filled, "gasline-ar": "inactive"}
+    trial = client.post("/practice/prediction", json={"state": shut, "memory": memory}).json
+    memory, held = trial["memory"], trial["prediction"]
+    assert held["sealed"]["plasma-vessel"]["was"] == "gas"
+    assert not plumbing_map.press_warnings(mapping, {**shut, plumbing_map.MEMORY_KEY: memory}, "GVU", "active")
+    pumping = plumbing_map.predict(mapping, {**shut, "GVU": "active"}, memory=memory, now=now)
+    assert not turbo_warnings(pumping)
+    memory = plumbing_map.update_memory(mapping, memory, pumping, now)
+    isolated = client.post("/practice/prediction", json={"state": shut, "memory": memory}).json["prediction"]
+    assert isolated["sealed"]["plasma-vessel"]["was"] == "upstream-high-vacuum"
+    assert not isolated["gas_symbols"]
+
+
+def test_process_gas_on_the_cross_warns_its_ion_gauge_and_clears_on_shutoff(client):
+    state = {key: "active" for key in ("mizuno-station", "TMPC", "GVC", "GVL", "cross-ionization-gauge",
+                                       "gasline-main", "gasline-ar", "argon-bottle")}
+    trial = client.post("/practice/prediction", json={"state": state}).json
+    warning_ids = [w["id"] for w in trial["prediction"]["warnings"] if not w.get("advisory")]
+    assert warning_ids == ["cross-ionization-gauge"]
+    assert trial["prediction"]["connections"]["cross-vessel"]["metered_only"]
+    state["argon-bottle"] = "inactive"
+    pumped = client.post("/practice/prediction", json={"state": state, "memory": trial["memory"]}).json
+    assert not pumped["prediction"]["warnings"]
+    assert not pumped["prediction"]["gas_symbols"]
+    state["GVC"] = "inactive"
+    isolated = client.post("/practice/prediction", json={"state": state, "memory": pumped["memory"]}).json
+    assert isolated["prediction"]["sealed"]["cross-vessel"]["was"] == "cross-high-vacuum"
 
 
 def test_the_designed_discharge_records_without_practice_and_clears_after(app, client, tmp_path):
@@ -1872,7 +1875,39 @@ def test_the_designed_discharge_records_without_practice_and_clears_after(app, c
     assert turbo_warnings(replayed.get("/predicted-vacuum").json) == []
     Path(app.config["LOG_FILE"]).write_text("timestamp,id,status,user\n", encoding="utf-8")
     kept = make_app(tmp_path).test_client()
-    assert [item["id"] for item in turbo_warnings(kept.get("/predicted-vacuum").json)] == ["TMPU"]
+    assert not turbo_warnings(kept.get("/predicted-vacuum").json)
+
+
+def test_legacy_argon_memory_replays_roughing_inside_one_saved_sequence(tmp_path):
+    # The bottle closes, the stopped turbo passes the backing rotary's suction
+    # through the open gate, and the gate closes again, all in one History row.
+    log = tmp_path / "logs.csv"
+    log.write_text("timestamp,id,status,user\n"
+                   "2026-09-10 12:00:00,argon-bottle,active,operator\n"
+                   "2026-09-10 12:00:01,gasline-ar,active,operator\n"
+                   "2026-09-10 12:00:02,gasline-main,active,operator\n"
+                   "2026-09-10 12:00:03,RoughU,active,operator\n", encoding="utf-8")
+    presses = [{"id": "argon-bottle", "status": "inactive"}, {"id": "GVU", "status": "active"},
+               {"id": "GVU", "status": "inactive"}]
+    stamp = "2026-10-01 12:00:00"
+    save_log_csv({"timestamp": stamp, "id": "GVU", "status": "inactive", "user": "operator",
+                  "changes": json.dumps(presses), "note": "practice sequence"}, log)
+    state_file = tmp_path / "elements_state.json"
+    state_file.write_text(json.dumps({
+        "gasline-ar": "active", "gasline-main": "active", "RoughU": "active",
+        plumbing_map.MEMORY_KEY: {
+            "plasma-vessel": {"state": "gas", "symbols": ["Ar"], "since": stamp, "turbo_pumped": False},
+            "qms-vessel": {"state": "gas", "symbols": ["He"], "since": stamp, "turbo_pumped": False}},
+    }))
+    before = state_file.read_bytes()
+    client = make_app(tmp_path).test_client()
+    for suffix in ("", "?at=" + stamp):
+        result = client.get("/predicted-vacuum" + suffix).json
+        assert result["sealed"]["plasma-vessel"]["was"] == "rough-vacuum"
+        assert all("Ar" not in mark["symbols"] for mark in result["gas_symbols"])
+    assert client.get("/predicted-vacuum").json["sealed"]["qms-vessel"]["symbols"] == ["He"]
+    assert state_file.read_bytes() == before
+    assert len(client.get("/history/events").json) == 5
 
 
 def test_a_press_that_would_vent_a_running_turbo_warns(client):
@@ -2329,6 +2364,15 @@ def test_every_state_colour_is_readable_on_the_diagram_ground(client):
     ]
     closest = min(pairs)
     assert closest[0] >= 18, (closest[1], closest[2], round(closest[0], 1))
+
+    # The old dark cross teal was only 14.8 from plasma blue. Include the
+    # optional layout in the pairwise check on its actual dark field.
+    dark = client.get("/plumbing?layout=mizuno").json["dark_palette"]
+    dark_colours = {item["id"]: item["color"] for item in dark["states"]}
+    cross = dark_colours.pop("cross-high-vacuum")
+    assert contrast(cross, dark["drawing"]["ground"]) >= 3
+    for name, colour in dark_colours.items():
+        assert ciede2000(cross, colour) >= 18, name
 
     # And the one pair queezz named by hand may not merely clear that bar: gas
     # and rough vacuum must sit in different hue families. "Gas color and rough

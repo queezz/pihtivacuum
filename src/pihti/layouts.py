@@ -31,7 +31,6 @@ class VacuumLayouts:
         hv_end = next(i for i, role in enumerate(mizuno["states"]) if role["id"] == "downstream-high-vacuum")
         mizuno["states"].insert(hv_end + 1, state)
         mizuno["dark_theme"]["states"][state["id"]] = addition["dark_color"]
-        mizuno["dark_theme"]["surfaces"].update(addition["dark_surfaces"])
         self.maps = {"standard": standard, "mizuno": mizuno}
         self.controls = {"standard": controls, "mizuno": controls + addition["controls"]}
         self.extra_names = {item["id"]: item["label"] for item in addition["controls"]}

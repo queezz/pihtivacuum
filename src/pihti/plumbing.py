@@ -65,6 +65,8 @@ TIME_FORMAT = "%Y-%m-%d %H:%M:%S"
 #: valve positions. It is not an element id and never will be: every id on the
 #: drawing comes from Inkscape, and none of them starts with an underscore.
 MEMORY_KEY = "_volumes"
+MEMORY_VERSION_KEY = "_volume_memory_version"
+MEMORY_VERSION = 1
 
 
 def load_plumbing(static_folder: str | Path) -> dict:
@@ -529,11 +531,9 @@ def update_memory(plumbing: dict, memory: dict | None, prediction: dict, now) ->
     A volume that is open to the room (``always: "air"``) has no memory: it is
     not holding anything, it *is* the room.
 
-    A gas entry also says whether a running turbo was pumping that volume, on
-    its own side of every metered entry, when it held the gas (0.30.0). That is
-    the difference between process gas at a few mTorr and an unroughed fill,
-    and it is what lets the turbo warning clear once the gas path is closed
-    (queezz, 2026-10-02: "Ha, gas is off, but the warning doesn't go").
+    A gas entry records the gas that actually reaches a volume. Once the
+    feed closes, an open pumping route replaces that entry. A sealed volume
+    keeps its last contents. Remembered vent air retains its own warning.
     """
     volumes: dict = plumbing.get("volumes") or {}
     moment = now if isinstance(now, datetime) else _parse_moment(now)
@@ -548,7 +548,7 @@ def update_memory(plumbing: dict, memory: dict | None, prediction: dict, now) ->
         if volume.get("always"):
             continue
         verdict = (prediction.get("volumes") or {}).get(name, ISOLATED)
-        if name in prediction.get("unroughed", []) and (out.get(name) or {}).get("state") in (AIR, GAS):
+        if name in prediction.get("unroughed", []) and (out.get(name) or {}).get("state") == AIR:
             continue
         if verdict != ISOLATED:
             entry = {"state": verdict, "since": None}
@@ -566,12 +566,7 @@ def update_memory(plumbing: dict, memory: dict | None, prediction: dict, now) ->
 
 
 def memory_predates_metering(memory: dict | None) -> bool:
-    """A stored memory written before 0.30.0, whose gas cannot be told apart.
-
-    Such a memory says *gas* without saying whether a turbo was pumping it, so
-    read as it stands it would keep the banner that 0.30.0 exists to clear. The
-    server replays it from history instead, which marks every entry afresh.
-    """
+    """Older gas entries lack the pump annotation that replay can reconstruct."""
     return any(
         entry.get("state") == GAS and "turbo_pumped" not in entry
         for entry in (memory or {}).values()
@@ -1285,43 +1280,16 @@ def mass_flow_warnings(plumbing: dict, state: dict, verdicts: dict, sealed: dict
     return found
 
 
-def _turbo_exposure(
-    plumbing: dict, state: dict, memory: dict, volume: str, verdict: str, reach: dict, beside: dict
-) -> tuple[str | None, dict]:
-    """What a running turbo is predicted to take in, and how to word it.
-
-    Vent air always counts, live or remembered anywhere the turbo reaches. Gas
-    counts when a bottle reaches the turbo without passing a ``metered_gas``
-    valve, or when gas is held on the turbo's side of those valves that no
-    turbo was pumping — an unroughed fill, which a reachable running rough pump
-    clears (0.28.0).
-
-    **Amended 2026-10-16** (queezz, journal 2026-10-07): "We inject gas via
-    precision needle valves or MFCs to make plasma, which is the designed mode
-    of operation." So process gas metered into a vessel its own turbo pumps is
-    an operating state rather than a warning, and gas the turbo was pumping when
-    last seen is not unroughed: on 2026-10-02 the banner outlived the discharge
-    ("Ha, gas is off, but the warning doesn't go") because the gas manifold
-    remembered argon it had only ever held under TMPU.
-    """
+def _turbo_air_exposure(plumbing: dict, state: dict, memory: dict, volume: str,
+                        verdict: str, reach: dict) -> str | None:
+    """Vent air warns a running turbo. Injected process gas is a pump load."""
     if verdict == AIR:
-        return AIR, {}
-    own_side = beside.get(volume, {volume})
-    if verdict == GAS and any(
-        source["volume"] in own_side and _is(state, source["id"], "active")
-        for source in plumbing.get("gas_sources") or []
-    ):
-        return GAS, {"unmetered": True}
+        return AIR
     component = reach.get(volume, {volume})
     if any(pump.get("kind") != TURBO and pump.get("volume") in component
            and _is(state, pump["id"], "active") for pump in plumbing.get("pumps") or []):
-        return None, {}
-    if any((memory.get(name) or {}).get("state") == AIR for name in component):
-        return AIR, {}
-    if any((memory.get(name) or {}).get("state") == GAS and not (memory.get(name) or {}).get("turbo_pumped")
-           for name in own_side):
-        return GAS, {}
-    return None, {}
+        return None
+    return AIR if any((memory.get(name) or {}).get("state") == AIR for name in component) else None
 
 
 def equipment_warnings(plumbing: dict, state: dict, verdicts: dict, sealed: dict, memory: dict, edges=(), names=()) -> list[dict]:
@@ -1329,7 +1297,6 @@ def equipment_warnings(plumbing: dict, state: dict, verdicts: dict, sealed: dict
     found = oil_warnings(plumbing, state, verdicts, sealed, memory)
     names = list(dict.fromkeys(names))
     reach = _reach(names, list(edges))
-    beside = _beside_meters(plumbing, names, list(edges))
     for kind, items, wanted in [("gauge", plumbing.get("gauges", []), IONIZATION),
                                 ("turbo", plumbing.get("pumps", []), TURBO)]:
         for item in items:
@@ -1339,13 +1306,12 @@ def equipment_warnings(plumbing: dict, state: dict, verdicts: dict, sealed: dict
             verdict = verdicts.get(volume, ISOLATED)
             if verdict == ISOLATED:
                 verdict = (sealed.get(volume) or {}).get("was", (memory.get(volume) or {}).get("state", ISOLATED))
-            extra: dict = {}
             if kind == "turbo":
-                verdict, extra = _turbo_exposure(plumbing, state, memory, volume, verdict, reach, beside)
+                verdict = _turbo_air_exposure(plumbing, state, memory, volume, verdict, reach)
             level = _exposure(verdict)
             if level:
                 found.append({"kind": kind, "id": item["id"], "volume": volume,
-                              "state": verdict, "level": level, **extra})
+                              "state": verdict, "level": level})
     return found
 
 
